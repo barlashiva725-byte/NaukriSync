@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Complete private student profile including personal details, qualification matrix, skills, certifications, experience, resume metadata, and exam eligibility settings isolated per Firebase Auth UID. Supports partial saves with unselected empty defaults.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "dateOfBirth": {
+          "type": "string",
+          "maxLength": 10,
+          "description": "YYYY-MM-DD or empty string for partially saved profile"
+        },
+        "gender": { "type": "string", "enum": ["", "Male", "Female", "Other"] },
+        "nationality": {
+          "type": "string",
+          "enum": ["", "Indian", "Nepal/Bhutan", "Tibetan Refugee", "Other"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["", "General", "EWS", "OBC-NCL", "SC", "ST"]
+        },
+        "domicileState": { "type": "string", "maxLength": 60 },
+        "district": { "type": "string", "maxLength": 80 },
+        "address": { "type": "string", "maxLength": 400 },
+        "isPwBD": { "type": "boolean" },
+        "isExServicemen": { "type": "boolean" },
+        "isCentralGovtEmployee": { "type": "boolean" },
+        "hasDrivingLicense": { "type": "boolean" },
+        "preferredCategories": {
+          "type": "array",
+          "maxItems": 23,
+          "description": "Preferred Indian government recruitment categories"
+        },
+        "upscAttemptsUsed": { "type": "number" },
+        "educationLevel": {
+          "type": "string",
+          "enum": ["", "10th", "12th", "ITI", "Diploma", "Graduate", "Postgraduate", "Doctorate"]
+        },
+        "stream": {
+          "type": "string",
+          "enum": [
+            "",
+            "Any",
+            "Science",
+            "Engineering",
+            "Commerce",
+            "Arts",
+            "Law",
+            "Medical",
+            "Computer Applications",
+            "Education",
+            "ITI / Trade"
+          ]
+        },
+        "percentage": {
+          "type": ["number", "null"],
+          "description": "Aggregate percentage (0-100) or null if not provided"
+        },
+        "isFinalYear": { "type": "boolean" },
+        "courseName": { "type": "string", "maxLength": 100 },
+        "branchSpecialization": { "type": "string", "maxLength": 120 },
+        "institutionName": { "type": "string", "maxLength": 160 },
+        "passingYear": { "type": "string", "maxLength": 10 },
+        "currentEducationStatus": {
+          "type": "string",
+          "enum": ["", "Studying", "Completed"]
+        },
+        "qualifications": {
+          "type": "object",
+          "description": "Structured 10th, Intermediate, ITI, Diploma, Degree, and Postgraduate qualification records."
+        },
+        "skills": {
+          "type": "object",
+          "description": "Programming languages, technical skills, computer skills, and other skills."
+        },
+        "certifications": { "type": "string", "maxLength": 2000 },
+        "workExperience": { "type": "string", "maxLength": 2000 },
+        "experienceYears": {
+          "type": ["number", "null"],
+          "description": "Years of relevant work experience (0-50) or null if not provided"
+        },
+        "resume": {
+          "type": "object",
+          "description": "Resume file metadata and optional external URL. Raw file binaries are not stored in Firestore."
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "fullName",
+        "email",
+        "dateOfBirth",
+        "gender",
+        "nationality",
+        "category",
+        "domicileState",
+        "district",
+        "address",
+        "isPwBD",
+        "isExServicemen",
+        "isCentralGovtEmployee",
+        "hasDrivingLicense",
+        "preferredCategories",
+        "upscAttemptsUsed",
+        "educationLevel",
+        "stream",
+        "percentage",
+        "isFinalYear",
+        "courseName",
+        "branchSpecialization",
+        "institutionName",
+        "passingYear",
+        "currentEducationStatus",
+        "qualifications",
+        "skills",
+        "certifications",
+        "workExperience",
+        "experienceYears",
+        "resume",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedJob": {
+      "title": "TrackedJob",
+      "description": "Per-user tracking status, reminder toggle, saved/submission dates, snapshot metadata, and personal notes for a government job notification.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "jobTitle": { "type": "string", "maxLength": 200 },
+        "organization": { "type": "string", "maxLength": 160 },
+        "stage": {
+          "type": "string",
+          "enum": ["none", "saved", "preparing", "applied", "admit_card", "result"]
+        },
+        "reminderEnabled": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 1500 },
+        "dateSaved": { "type": "string", "maxLength": 40 },
+        "applicationDeadline": { "type": "string", "maxLength": 40 },
+        "submissionDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "jobId", "stage", "reminderEnabled", "notes", "createdAt", "updatedAt"]
+    },
+    "NotificationState": {
+      "title": "NotificationState",
+      "description": "Read status for computed deadline and eligibility alerts per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "notifId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "read": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "notifId", "read", "updatedAt"]
+    },
+    "JobNotification": {
+      "title": "JobNotification",
+      "description": "Published government job notification document maintained exclusively by the backend scheduler/admin SDK.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "organization": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "recruitmentCategory": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "verificationStatus": { "type": "string", "maxLength": 60 },
+        "isPublished": { "type": "boolean" }
+      },
+      "required": ["title", "organization", "recruitmentCategory", "isPublished"]
+    },
+    "OfficialRecruitmentSource": {
+      "title": "OfficialRecruitmentSource",
+      "description": "Registry of official Indian government recruitment portals scanned by the future backend scheduler.",
+      "type": "object",
+      "properties": {
+        "sourceId": { "type": "string", "maxLength": 100 },
+        "organizationName": { "type": "string", "maxLength": 180 },
+        "recruitmentCategory": { "type": "string", "maxLength": 80 },
+        "officialWebsite": { "type": "string", "maxLength": 300 },
+        "officialRecruitmentPage": { "type": "string", "maxLength": 300 },
+        "active": { "type": "boolean" },
+        "verificationStatus": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["sourceId", "organizationName", "recruitmentCategory", "active"]
+    },
+    "ScanRun": {
+      "title": "ScanRun",
+      "description": "Server-side audit log of automated portal scanning executions. Completely inaccessible from client SDKs.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string" },
+        "sourceId": { "type": "string" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["success", "partial", "failed"] }
+      },
+      "required": ["runId", "sourceId", "startedAt", "status"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student profile document containing PII and eligibility criteria."
+    },
+    "/users/{userId}/trackedJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/TrackedJob" },
+      "description": "User's saved/applied job tracking records, deadlines, submission dates, and notes."
+    },
+    "/users/{userId}/notificationStates/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationState" },
+      "description": "User's read state records for eligibility and deadline alerts."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobNotification" },
+      "description": "Published official government job notifications (read-only from client)."
+    },
+    "/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/OfficialRecruitmentSource" },
+      "description": "Verified official government recruitment portal registry (read-only from client)."
+    },
+    "/scanRuns/{runId}": {
+      "schema": { "$ref": "#/entities/ScanRun" },
+      "description": "Backend scanner execution history (Admin SDK only, client access denied)."
+    }
+  }
+}

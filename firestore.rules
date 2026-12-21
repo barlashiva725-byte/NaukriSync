@@ -1,0 +1,359 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function hasParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidQualificationEntry(e) {
+      return e is map
+        && e.size() == 4
+        && e.passed is bool
+        && e.year is string
+        && e.boardOrUniversity is string
+        && e.percentage is string;
+    }
+
+    function isValidQualifications(q) {
+      return q is map
+        && q.size() == 6
+        && isValidQualificationEntry(q.tenth)
+        && isValidQualificationEntry(q.intermediate)
+        && isValidQualificationEntry(q.iti)
+        && isValidQualificationEntry(q.diploma)
+        && isValidQualificationEntry(q.degree)
+        && isValidQualificationEntry(q.postgraduate);
+    }
+
+    function isValidSkills(s) {
+      return s is map
+        && s.size() == 4
+        && s.programmingLanguages is string
+        && s.technicalSkills is string
+        && s.computerSkills is string
+        && s.otherSkills is string;
+    }
+
+    function isValidResume(r) {
+      return r is map
+        && r.size() == 5
+        && r.fileName is string
+        && r.fileSizeBytes is number && r.fileSizeBytes >= 0 && r.fileSizeBytes <= 20000000
+        && r.fileType is string
+        && r.externalUrl is string
+        && r.uploadedAt is string;
+    }
+
+    function isValidOptStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
+    }
+
+    function isValidOptionalNumber(v, maxVal) {
+      return v == null || (v is number && v >= 0 && v <= maxVal);
+    }
+
+    function isValidRangeNumber(v, maxVal) {
+      return v is number && v >= 0 && v <= maxVal;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      let keys = data.keys();
+      let dob = data.get('dateOfBirth', '');
+      let pc = data.get('preferredCategories', []);
+      return keys.hasAll(['ownerId', 'fullName', 'email', 'createdAt', 'updatedAt'])
+        && keys.hasOnly([
+          'ownerId',
+          'fullName',
+          'email',
+          'phone',
+          'dateOfBirth',
+          'gender',
+          'nationality',
+          'category',
+          'domicileState',
+          'district',
+          'address',
+          'isPwBD',
+          'isExServicemen',
+          'isCentralGovtEmployee',
+          'hasDrivingLicense',
+          'preferredCategories',
+          'upscAttemptsUsed',
+          'educationLevel',
+          'stream',
+          'percentage',
+          'isFinalYear',
+          'courseName',
+          'branchSpecialization',
+          'institutionName',
+          'passingYear',
+          'currentEducationStatus',
+          'qualifications',
+          'skills',
+          'certifications',
+          'workExperience',
+          'experienceYears',
+          'resume',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == userId
+        && isValidOptStr(data.fullName, 100)
+        && isValidOptStr(data.email, 160)
+        && isValidOptStr(data.get('phone', ''), 24)
+        && dob is string && dob.matches('^([0-9]{4}-[0-9]{2}-[0-9]{2})?$')
+        && data.get('gender', '') in ['', 'Male', 'Female', 'Other']
+        && data.get('nationality', '') in ['', 'Indian', 'Nepal/Bhutan', 'Tibetan Refugee', 'Other']
+        && data.get('category', '') in ['', 'General', 'EWS', 'OBC-NCL', 'SC', 'ST']
+        && isValidOptStr(data.get('domicileState', ''), 60)
+        && isValidOptStr(data.get('district', ''), 80)
+        && isValidOptStr(data.get('address', ''), 400)
+        && data.get('isPwBD', false) is bool
+        && data.get('isExServicemen', false) is bool
+        && data.get('isCentralGovtEmployee', false) is bool
+        && data.get('hasDrivingLicense', false) is bool
+        && pc is list
+        && pc.size() <= 23
+        && pc.hasOnly([
+          'Central Government',
+          'State Government',
+          'District Government Recruitment',
+          'Indian Army',
+          'Indian Navy',
+          'Indian Air Force',
+          'Indian Coast Guard',
+          'Defence Civilian Recruitment',
+          'Indian Railways',
+          'Banking',
+          'Public Sector Undertakings',
+          'ISRO',
+          'DRDO',
+          'CSIR',
+          'ICAR',
+          'UPSC',
+          'SSC',
+          'State Public Service Commissions',
+          'Police and Uniformed Services',
+          'Government Universities and Colleges',
+          'Government Hospitals and Health Departments',
+          'Courts and Judicial Recruitment',
+          'Other government departments'
+        ])
+        && isValidRangeNumber(data.get('upscAttemptsUsed', 0), 20)
+        && data.get('educationLevel', '') in ['', '10th', '12th', 'ITI', 'Diploma', 'Graduate', 'Postgraduate', 'Doctorate']
+        && data.get('stream', '') in [
+          '',
+          'Any',
+          'Science',
+          'Engineering',
+          'Commerce',
+          'Arts',
+          'Law',
+          'Medical',
+          'Computer Applications',
+          'Education',
+          'ITI / Trade'
+        ]
+        && isValidOptionalNumber(data.get('percentage', null), 100)
+        && data.get('isFinalYear', false) is bool
+        && isValidOptStr(data.get('courseName', ''), 100)
+        && isValidOptStr(data.get('branchSpecialization', ''), 120)
+        && isValidOptStr(data.get('institutionName', ''), 160)
+        && isValidOptStr(data.get('passingYear', ''), 10)
+        && data.get('currentEducationStatus', '') in ['', 'Studying', 'Completed']
+        && (!('qualifications' in data) || isValidQualifications(data.qualifications))
+        && (!('skills' in data) || isValidSkills(data.skills))
+        && isValidOptStr(data.get('certifications', ''), 2000)
+        && isValidOptStr(data.get('workExperience', ''), 2000)
+        && isValidOptionalNumber(data.get('experienceYears', null), 50)
+        && (!('resume' in data) || isValidResume(data.resume))
+        && (data.createdAt == request.time || data.createdAt is timestamp)
+        && (data.updatedAt == request.time || data.updatedAt is timestamp);
+    }
+
+    function isValidTrackedJob(data, userId, jobId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'jobId',
+          'stage',
+          'reminderEnabled',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'jobId',
+          'jobTitle',
+          'organization',
+          'stage',
+          'reminderEnabled',
+          'notes',
+          'dateSaved',
+          'applicationDeadline',
+          'submissionDate',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.jobId is string
+        && data.jobId == jobId
+        && isValidId(data.jobId)
+        && (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 200))
+        && (!('organization' in data) || (data.organization is string && data.organization.size() <= 160))
+        && data.stage in ['none', 'saved', 'preparing', 'applied', 'admit_card', 'result']
+        && data.reminderEnabled is bool
+        && data.notes is string
+        && data.notes.size() <= 1500
+        && (!('dateSaved' in data) || (data.dateSaved is string && data.dateSaved.size() <= 40))
+        && (!('applicationDeadline' in data) || (data.applicationDeadline is string && data.applicationDeadline.size() <= 40))
+        && (!('submissionDate' in data) || (data.submissionDate is string && data.submissionDate.size() <= 40))
+        && (data.createdAt == request.time || data.createdAt is timestamp)
+        && (data.updatedAt == request.time || data.updatedAt is timestamp);
+    }
+
+    function isValidNotificationState(data, userId, notifId) {
+      return data.keys().hasAll(['ownerId', 'notifId', 'read', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'notifId', 'read', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.notifId is string
+        && data.notifId == notifId
+        && isValidId(data.notifId)
+        && data.read is bool
+        && (data.updatedAt == request.time || data.updatedAt is timestamp);
+    }
+
+    // --- Collection: Private Student Profiles (PII isolated to owner) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId);
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && (
+          !('createdAt' in existing())
+          || !(existing().createdAt is timestamp)
+          || incoming().createdAt == existing().createdAt
+        );
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // --- Subcollection: Tracked Jobs ---
+      match /trackedJobs/{jobId} {
+        allow get: if isValidId(userId) && isValidId(jobId) && isOwner(userId) && hasParentUser(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(jobId)
+          && isOwner(userId)
+          && isValidTrackedJob(incoming(), userId, jobId)
+          && hasParentUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(jobId)
+          && isOwner(userId)
+          && isValidTrackedJob(incoming(), userId, jobId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().jobId == existing().jobId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'jobTitle',
+            'organization',
+            'stage',
+            'reminderEnabled',
+            'notes',
+            'dateSaved',
+            'applicationDeadline',
+            'submissionDate',
+            'updatedAt'
+          ])
+          && hasParentUser(userId);
+
+        allow delete: if isValidId(userId) && isValidId(jobId) && isOwner(userId) && hasParentUser(userId);
+      }
+
+      // --- Subcollection: Notification Read States ---
+      match /notificationStates/{notifId} {
+        allow get: if isValidId(userId) && isValidId(notifId) && isOwner(userId) && hasParentUser(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(notifId)
+          && isOwner(userId)
+          && isValidNotificationState(incoming(), userId, notifId)
+          && hasParentUser(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(notifId)
+          && isOwner(userId)
+          && isValidNotificationState(incoming(), userId, notifId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().notifId == existing().notifId
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'read',
+            'updatedAt'
+          ])
+          && hasParentUser(userId);
+
+        allow delete: if isValidId(userId) && isValidId(notifId) && isOwner(userId) && hasParentUser(userId);
+      }
+    }
+
+    // --- Collection: Published Official Government Job Notifications (Admin/Scheduler writes only) ---
+    match /jobs/{jobId} {
+      allow get: if isValidId(jobId) && isSignedIn() && existing().isPublished == true;
+      allow list: if isSignedIn() && resource.data.isPublished == true;
+      allow create, update, delete: if false;
+    }
+
+    // --- Collection: Official Recruitment Source Registry (Admin/Scheduler writes only) ---
+    match /sources/{sourceId} {
+      allow get: if isValidId(sourceId) && isSignedIn() && existing().active == true;
+      allow list: if isSignedIn() && resource.data.active == true;
+      allow create, update, delete: if false;
+    }
+
+    // --- Collection: Backend Scanner Execution History (Server Admin SDK only) ---
+    match /scanRuns/{runId} {
+      allow read, write: if false;
+    }
+  }
+}

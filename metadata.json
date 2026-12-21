@@ -1,0 +1,6 @@
+{
+  "name": "SarkariPath",
+  "description": "Responsive web app for Indian students to track government job eligibility, deadlines, and official notifications based on age, category, qualification, and domicile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
