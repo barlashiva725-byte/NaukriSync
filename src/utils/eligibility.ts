@@ -361,6 +361,85 @@ export function evaluateEligibility(
     }
   }
 
+  // 4b. Engineering / Diploma Branch Specialization Check (when explicitly specified)
+  const branchText = (job.courseAndBranchRequirements || '').toLowerCase();
+  const branchSpecs: Array<{ label: string; aliases: string[] }> = [
+    { label: 'Computer Science', aliases: ['computer science', 'cse', 'cs&e', 'software engineering'] },
+    { label: 'Information Technology', aliases: ['information technology', ' b.tech it', 'diploma in it'] },
+    { label: 'Electronics & Communication', aliases: ['electronics & communication', 'electronics and communication', 'ece', 'electronics engineering'] },
+    { label: 'Electrical Engineering', aliases: ['electrical engineering', 'eee', 'electrical & electronics'] },
+    { label: 'Mechanical Engineering', aliases: ['mechanical engineering', 'mechanical'] },
+    { label: 'Civil Engineering', aliases: ['civil engineering', 'civil'] },
+    { label: 'Chemical Engineering', aliases: ['chemical engineering', 'chemical'] },
+    { label: 'Aerospace Engineering', aliases: ['aerospace', 'aeronautical'] },
+  ];
+  const requiredBranches = branchSpecs.filter((b) =>
+    b.aliases.some((alias) => branchText.includes(alias))
+  );
+  if (
+    requiredBranches.length > 0 &&
+    !branchText.includes('any branch') &&
+    !branchText.includes('any discipline') &&
+    (job.allowedStreams.includes('Engineering') || profile.stream === 'Engineering' || profile.educationLevel === 'Diploma')
+  ) {
+    const userBranchText = `${profile.branchSpecialization || ''} ${profile.courseName || ''}`.trim().toLowerCase();
+    if (!userBranchText) {
+      missingInformation.push('Branch / Specialization');
+      checks.push({
+        id: 'branch',
+        label: 'Engineering / Diploma Branch',
+        required: requiredBranches.map((b) => b.label).join(', '),
+        yours: 'Not provided',
+        outcome: 'manual',
+        note: job.courseAndBranchRequirements,
+      });
+    } else {
+      const matchedBranch = requiredBranches.find((b) =>
+        b.aliases.some((alias) => userBranchText.includes(alias))
+      );
+      if (matchedBranch) {
+        matchedConditions.push(`Branch (${profile.branchSpecialization || profile.courseName}) matches ${matchedBranch.label}.`);
+        checks.push({
+          id: 'branch',
+          label: 'Engineering / Diploma Branch',
+          required: requiredBranches.map((b) => b.label).join(', '),
+          yours: profile.branchSpecialization || profile.courseName,
+          outcome: 'pass',
+        });
+      } else {
+        const userKnownBranch = branchSpecs.find((b) =>
+          b.aliases.some((alias) => userBranchText.includes(alias))
+        );
+        const allowsEquivalent = /\b(equivalent|allied|relevant\s+discipline|related\s+branch|similar\s+discipline|or\s+other)\b/i.test(
+          branchText
+        );
+        const reqLabel = requiredBranches.map((b) => b.label).join(', ');
+        if (userKnownBranch && !allowsEquivalent) {
+          failedConditions.push(
+            `Branch mismatch: requires ${reqLabel}, but your branch is ${userKnownBranch.label}.`
+          );
+          checks.push({
+            id: 'branch',
+            label: 'Engineering / Diploma Branch',
+            required: reqLabel,
+            yours: profile.branchSpecialization || profile.courseName,
+            outcome: 'fail',
+            note: `Required branches: ${reqLabel}.`,
+          });
+        } else {
+          checks.push({
+            id: 'branch',
+            label: 'Engineering / Diploma Branch',
+            required: reqLabel,
+            yours: profile.branchSpecialization || profile.courseName,
+            outcome: 'manual',
+            note: 'Your listed branch did not clearly match the mentioned branches — confirm equivalence in the official PDF.',
+          });
+        }
+      }
+    }
+  }
+
   // 5. Minimum Percentage (when required)
   const reqPct =
     !hasCategory ||
@@ -554,8 +633,8 @@ export function evaluateEligibility(
     }
   }
 
-  // 11. Attempt Limit (UPSC CSE)
-  if (job.id === 'upsc-cse-2027' && job.maxAttemptsGeneral && job.maxAttemptsOBC) {
+  // 11. Attempt Limit (for any exam specifying attempt caps)
+  if (job.maxAttemptsGeneral && job.maxAttemptsOBC) {
     if (!hasCategory) {
       checks.push({
         id: 'attempts',

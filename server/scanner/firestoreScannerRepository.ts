@@ -1,0 +1,443 @@
+/**
+ * Production-Ready Firestore Scanner Repository (Admin-SDK-Compatible, Injectable)
+ *
+ * IMPORTANT (Starter Tier Project Compliance):
+ *   This repository is designed to wrap `firebase-admin/firestore` (`getFirestore(app, dbId)`
+ *   and `Timestamp`) without importing `firebase-admin` directly inside the Google-hosted
+ *   Starter Tier project (`smooth-streamer-2c43l`). Once you upgrade to a user-owned Blaze
+ *   project with IAM enabled, pass the Admin Firestore instance into this class with zero
+ *   changes to repository logic.
+ *
+ * Security & Data Minimization:
+ *   - Never imported from frontend React code.
+ *   - Strips non-eligibility PII (phone, address, email, resume links) during profile loading.
+ *   - Uses bounded pagination (`pageSize`) instead of unbounded user collection reads.
+ *   - Uses atomic batch writes for `/jobs` + `/jobHashes` and `create()` for `/notifications`
+ *     so duplicate alerts cannot be created or overwrite an existing `read: true` state.
+ *   - Preserves existing `createdAt` timestamps on job updates.
+ */
+
+import { createEmptyProfile } from '../../src/data/indianStates';
+import type { JobNotification, StudentProfile } from '../../src/types';
+import {
+  SCANNER_CONFIG,
+  type DailyUserAlert,
+  type RegisteredUserRecord,
+  type ScannerRepository,
+  type ScanRunRecord,
+  type ScanSourceRecord,
+} from './scannerConfig';
+import { getOfficialScanSources } from './sourceRegistry';
+
+/**
+ * Minimal structural interfaces matching `firebase-admin/firestore` so this
+ * module compiles and runs cleanly with either the real Admin SDK (post-upgrade)
+ * or `FakeFirestoreClient` in automated tests.
+ */
+export interface FirestoreTimestampLike {
+  toDate(): Date;
+}
+
+export interface FirestoreDocSnapshotLike {
+  id: string;
+  exists: boolean;
+  data(): Record<string, unknown> | undefined;
+}
+
+export interface FirestoreQuerySnapshotLike {
+  docs: FirestoreDocSnapshotLike[];
+}
+
+export interface FirestoreDocRefLike {
+  id: string;
+  get(): Promise<FirestoreDocSnapshotLike>;
+  set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
+  create(data: Record<string, unknown>): Promise<unknown>;
+  update(data: Record<string, unknown>): Promise<unknown>;
+  delete(): Promise<unknown>;
+  collection(path: string): FirestoreCollectionRefLike;
+}
+
+export interface FirestoreQueryLike {
+  select(...fields: string[]): FirestoreQueryLike;
+  limit(limit: number): FirestoreQueryLike;
+  startAfter(cursor: FirestoreDocSnapshotLike | unknown): FirestoreQueryLike;
+  where(fieldPath: string, opStr: '==' | '!=' | '<' | '<=' | '>' | '>=', value: unknown): FirestoreQueryLike;
+  orderBy(fieldPath: string, directionStr?: 'asc' | 'desc'): FirestoreQueryLike;
+  get(): Promise<FirestoreQuerySnapshotLike>;
+}
+
+export interface FirestoreCollectionRefLike extends FirestoreQueryLike {
+  doc(docId: string): FirestoreDocRefLike;
+}
+
+export interface FirestoreWriteBatchLike {
+  set(ref: FirestoreDocRefLike, data: Record<string, unknown>, options?: { merge?: boolean }): FirestoreWriteBatchLike;
+  delete(ref: FirestoreDocRefLike): FirestoreWriteBatchLike;
+  commit(): Promise<unknown>;
+}
+
+export interface FirestoreLikeClient {
+  collection(path: string): FirestoreCollectionRefLike;
+  batch(): FirestoreWriteBatchLike;
+}
+
+export interface TimestampFactory {
+  now(): FirestoreTimestampLike;
+  fromDate(date: Date): FirestoreTimestampLike;
+}
+
+export interface FirestoreRepositoryOptions {
+  userPageSize?: number;
+  maxUsersPerRun?: number;
+  fallbackToStaticSources?: boolean;
+  onlyAutomatableFallback?: boolean;
+}
+
+function isAlreadyExistsError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: number | string }).code;
+  return code === 6 || code === 'already-exists' || code === 'ALREADY_EXISTS';
+}
+
+function isTimestampLike(val: unknown): val is FirestoreTimestampLike {
+  return Boolean(val && typeof val === 'object' && typeof (val as FirestoreTimestampLike).toDate === 'function');
+}
+
+function timestampToIso(val: unknown): string {
+  if (typeof val === 'string') return val;
+  if (isTimestampLike(val)) return val.toDate().toISOString();
+  return '';
+}
+
+/**
+ * Data-minimized projection converting a raw Firestore `/users/{uid}` document
+ * into the eligibility-only `StudentProfile` shape (explicitly omitting phone,
+ * address, email, and resume URLs).
+ */
+export function projectEligibilityProfile(raw: Record<string, unknown>): StudentProfile {
+  const base = createEmptyProfile('', '');
+  return {
+    ...base,
+    fullName: '', // Not needed for eligibility evaluation
+    email: '', // Stripped for PII minimization
+    phone: '', // Stripped for PII minimization
+    address: '', // Stripped for PII minimization
+    institutionName: '', // Stripped for PII minimization
+    resume: {
+      ...base.resume,
+      fileName: '',
+      externalUrl: '',
+    },
+    dateOfBirth: typeof raw.dateOfBirth === 'string' ? raw.dateOfBirth : '',
+    gender: (raw.gender as StudentProfile['gender']) || '',
+    nationality: (raw.nationality as StudentProfile['nationality']) || '',
+    category: (raw.category as StudentProfile['category']) || '',
+    domicileState: typeof raw.domicileState === 'string' ? raw.domicileState : '',
+    district: typeof raw.district === 'string' ? raw.district : '',
+    isPwBD: Boolean(raw.isPwBD),
+    isExServicemen: Boolean(raw.isExServicemen),
+    isCentralGovtEmployee: Boolean(raw.isCentralGovtEmployee),
+    hasDrivingLicense: Boolean(raw.hasDrivingLicense),
+    preferredCategories: Array.isArray(raw.preferredCategories)
+      ? (raw.preferredCategories as StudentProfile['preferredCategories'])
+      : [],
+    upscAttemptsUsed: typeof raw.upscAttemptsUsed === 'number' ? raw.upscAttemptsUsed : 0,
+    educationLevel: (raw.educationLevel as StudentProfile['educationLevel']) || '',
+    stream: (raw.stream as StudentProfile['stream']) || '',
+    percentage: typeof raw.percentage === 'number' ? raw.percentage : null,
+    isFinalYear: Boolean(raw.isFinalYear),
+    courseName: typeof raw.courseName === 'string' ? raw.courseName : '',
+    branchSpecialization: typeof raw.branchSpecialization === 'string' ? raw.branchSpecialization : '',
+    passingYear: typeof raw.passingYear === 'string' ? raw.passingYear : '',
+    currentEducationStatus: (raw.currentEducationStatus as StudentProfile['currentEducationStatus']) || '',
+    qualifications:
+      raw.qualifications && typeof raw.qualifications === 'object'
+        ? (raw.qualifications as StudentProfile['qualifications'])
+        : base.qualifications,
+    skills:
+      raw.skills && typeof raw.skills === 'object'
+        ? (raw.skills as StudentProfile['skills'])
+        : base.skills,
+    certifications: typeof raw.certifications === 'string' ? raw.certifications : '',
+    workExperience: typeof raw.workExperience === 'string' ? raw.workExperience : '',
+    experienceYears: typeof raw.experienceYears === 'number' ? raw.experienceYears : null,
+    updatedAt: timestampToIso(raw.updatedAt),
+  };
+}
+
+/**
+ * Sanitizes a job record before persisting to Firestore so string bounds and
+ * history caps stay aligned with `firestore.rules` (`isValidJobRecord`).
+ */
+function sanitizeJobPayload(
+  job: JobNotification,
+  createdAt: FirestoreTimestampLike,
+  updatedAt: FirestoreTimestampLike
+): Record<string, unknown> {
+  return {
+    ...job,
+    title: job.title.slice(0, 220),
+    organization: job.organization.slice(0, 180),
+    department: (job.department ?? '').slice(0, 160),
+    postName: (job.postName ?? '').slice(0, 160),
+    shortOrg: (job.shortOrg ?? '').slice(0, 40),
+    advtNumber: (job.advtNumber ?? '').slice(0, 100),
+    officialUrl: (job.officialUrl ?? '').slice(0, 500),
+    officialPdfUrl: (job.officialPdfUrl ?? '').slice(0, 500),
+    applicationUrl: (job.applicationUrl ?? '').slice(0, 500),
+    verificationNotes: (job.verificationNotes ?? '').slice(0, 1000),
+    summary: (job.summary ?? '').slice(0, 2000),
+    verificationHistory: Array.isArray(job.verificationHistory)
+      ? job.verificationHistory.slice(-25)
+      : [],
+    createdAt,
+    updatedAt,
+  };
+}
+
+export class FirestoreScannerRepository implements ScannerRepository {
+  private readonly cols = SCANNER_CONFIG.firestoreCollections;
+  private readonly userPageSize: number;
+  private readonly maxUsersPerRun: number;
+  private readonly fallbackToStaticSources: boolean;
+  private readonly onlyAutomatableFallback: boolean;
+
+  constructor(
+    private readonly db: FirestoreLikeClient,
+    private readonly timestamps: TimestampFactory,
+    options?: FirestoreRepositoryOptions
+  ) {
+    this.userPageSize = Math.min(Math.max(options?.userPageSize ?? 200, 1), 500);
+    this.maxUsersPerRun = Math.max(options?.maxUsersPerRun ?? 5_000, 1);
+    this.fallbackToStaticSources = options?.fallbackToStaticSources ?? true;
+    this.onlyAutomatableFallback = options?.onlyAutomatableFallback ?? true;
+  }
+
+  async listActiveSources(): Promise<ScanSourceRecord[]> {
+    const snap = await this.db
+      .collection(this.cols.sources)
+      .where('active', '==', true)
+      .get();
+
+    const fromDb: ScanSourceRecord[] = [];
+    for (const doc of snap.docs) {
+      const data = doc.data();
+      if (!data) continue;
+      if (typeof data.officialWebsite !== 'string' || typeof data.officialRecruitmentPage !== 'string') {
+        continue;
+      }
+      fromDb.push({
+        sourceId: typeof data.sourceId === 'string' ? data.sourceId : doc.id,
+        organizationName: typeof data.organizationName === 'string' ? data.organizationName : doc.id,
+        shortCode: typeof data.shortCode === 'string' ? data.shortCode : undefined,
+        officialWebsite: data.officialWebsite,
+        officialRecruitmentPage: data.officialRecruitmentPage,
+        feedUrl: typeof data.feedUrl === 'string' && data.feedUrl ? data.feedUrl : undefined,
+        collectionMethod: (data.collectionMethod as ScanSourceRecord['collectionMethod']) || 'Manual PDF Review',
+        active: Boolean(data.active),
+      });
+    }
+
+    if (fromDb.length > 0) return fromDb;
+    if (this.fallbackToStaticSources) {
+      return getOfficialScanSources({ onlyAutomatable: this.onlyAutomatableFallback });
+    }
+    return [];
+  }
+
+  async listExistingJobs(): Promise<JobNotification[]> {
+    const snap = await this.db.collection(this.cols.jobs).get();
+    return snap.docs.map((doc) => {
+      const data = (doc.data() ?? {}) as Record<string, unknown>;
+      return {
+        ...(data as unknown as JobNotification),
+        id: doc.id,
+        createdAt: timestampToIso(data.createdAt),
+        updatedAt: timestampToIso(data.updatedAt),
+      };
+    });
+  }
+
+  async listKnownContentHashes(): Promise<Set<string>> {
+    const snap = await this.db.collection(this.cols.jobHashes).select().get();
+    return new Set(snap.docs.map((d) => d.id));
+  }
+
+  async upsertJob(job: JobNotification, contentHash: string): Promise<void> {
+    const nowTs = this.timestamps.now();
+    const jobRef = this.db.collection(this.cols.jobs).doc(job.id);
+    const existing = await jobRef.get();
+    const existingCreated = existing.exists ? existing.data()?.createdAt : undefined;
+    const createdAtTs = isTimestampLike(existingCreated) ? existingCreated : nowTs;
+
+    const payload = sanitizeJobPayload(job, createdAtTs, nowTs);
+    const batch = this.db.batch();
+    batch.set(jobRef, payload, { merge: true });
+
+    if (contentHash) {
+      const hashRef = this.db.collection(this.cols.jobHashes).doc(contentHash);
+      batch.set(hashRef, {
+        jobId: job.id,
+        sourceId: job.sourceId,
+        updatedAt: nowTs,
+      });
+    }
+
+    await batch.commit();
+  }
+
+  async recordScanRun(run: ScanRunRecord): Promise<void> {
+    const runRef = this.db.collection(this.cols.scanRuns).doc(run.runId);
+    await runRef.set({
+      ...run,
+      recordedAt: this.timestamps.now(),
+    });
+  }
+
+  async listRegisteredUsers(): Promise<RegisteredUserRecord[]> {
+    const results: RegisteredUserRecord[] = [];
+    let cursor: FirestoreDocSnapshotLike | null = null;
+
+    while (results.length < this.maxUsersPerRun) {
+      const remaining = this.maxUsersPerRun - results.length;
+      const take = Math.min(this.userPageSize, remaining);
+      let query = this.db.collection(this.cols.users).limit(take);
+      if (cursor) {
+        query = query.startAfter(cursor);
+      }
+
+      const snap = await query.get();
+      if (snap.docs.length === 0) break;
+
+      for (const userDoc of snap.docs) {
+        const raw = userDoc.data();
+        if (!raw) continue;
+        const userRef = this.db.collection(this.cols.users).doc(userDoc.id);
+        const [notifSnap, trackedSnap] = await Promise.all([
+          userRef.collection(this.cols.notificationsSubcollection).select().get(),
+          userRef.collection(this.cols.trackedJobsSubcollection).get(),
+        ]);
+
+        const trackedStages: Record<string, { stage: string; reminderEnabled: boolean }> = {};
+        for (const t of trackedSnap.docs) {
+          const td = t.data() ?? {};
+          trackedStages[t.id] = {
+            stage: typeof td.stage === 'string' ? td.stage : 'none',
+            reminderEnabled: Boolean(td.reminderEnabled),
+          };
+        }
+
+        results.push({
+          uid: userDoc.id,
+          profile: projectEligibilityProfile(raw),
+          trackedStages,
+          existingAlertIds: new Set(notifSnap.docs.map((d) => d.id)),
+        });
+      }
+
+      if (snap.docs.length < take) break;
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+
+    return results;
+  }
+
+  /**
+   * Atomically creates each notification document using `create()`, guaranteeing
+   * duplicate alert IDs are skipped and existing `read: true` states are preserved.
+   */
+  async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
+    let saved = 0;
+    const nowTs = this.timestamps.now();
+
+    for (const alert of alerts) {
+      const alertRef = this.db
+        .collection(this.cols.users)
+        .doc(alert.userId)
+        .collection(this.cols.notificationsSubcollection)
+        .doc(alert.id);
+
+      try {
+        await alertRef.create({
+          ...alert,
+          title: alert.title.slice(0, 200),
+          message: alert.message.slice(0, 1000),
+          reasons: alert.reasons.slice(0, 8),
+          read: false,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+        saved++;
+      } catch (err) {
+        if (!isAlreadyExistsError(err)) throw err;
+      }
+    }
+
+    return saved;
+  }
+
+  async listUserAlerts(userId: string, maxItems = 50): Promise<DailyUserAlert[]> {
+    const snap = await this.db
+      .collection(this.cols.users)
+      .doc(userId)
+      .collection(this.cols.notificationsSubcollection)
+      .orderBy('createdAt', 'desc')
+      .limit(Math.min(Math.max(maxItems, 1), 200))
+      .get();
+
+    return snap.docs.map((doc) => {
+      const d = (doc.data() ?? {}) as Record<string, unknown>;
+      return {
+        ...(d as unknown as DailyUserAlert),
+        id: doc.id,
+        createdAt: timestampToIso(d.createdAt),
+      };
+    });
+  }
+
+  async markAlertRead(userId: string, alertId: string, read = true): Promise<void> {
+    await this.db
+      .collection(this.cols.users)
+      .doc(userId)
+      .collection(this.cols.notificationsSubcollection)
+      .doc(alertId)
+      .update({
+        read: Boolean(read),
+        updatedAt: this.timestamps.now(),
+      });
+  }
+
+  async listUserFcmTokens(userId: string): Promise<Array<{ tokenId: string; token: string }>> {
+    const snap = await this.db
+      .collection(this.cols.users)
+      .doc(userId)
+      .collection(this.cols.fcmTokensSubcollection)
+      .get();
+
+    return snap.docs
+      .map((doc) => {
+        const d = doc.data() ?? {};
+        return {
+          tokenId: doc.id,
+          token: typeof d.token === 'string' ? d.token : '',
+        };
+      })
+      .filter((row) => row.token.length >= 20);
+  }
+
+  async deleteStaleFcmTokens(userId: string, tokenIds: string[]): Promise<number> {
+    if (tokenIds.length === 0) return 0;
+    const batch = this.db.batch();
+    const col = this.db
+      .collection(this.cols.users)
+      .doc(userId)
+      .collection(this.cols.fcmTokensSubcollection);
+
+    for (const id of tokenIds) {
+      batch.delete(col.doc(id));
+    }
+    await batch.commit();
+    return tokenIds.length;
+  }
+}

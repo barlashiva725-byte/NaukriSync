@@ -1,0 +1,29 @@
+# Standalone Cloud Run Dockerfile for the Daily Official Job Scanner
+# Do NOT deploy until your Firebase / GCP project is upgraded to Blaze with IAM enabled.
+# Build from the repository root with:
+#   docker build -f server/scanner/Dockerfile.cloudrun -t sarkaripath-scanner .
+
+FROM node:22-alpine AS base
+WORKDIR /app
+
+COPY package.json bun.lock* package-lock.json* ./
+RUN npm ci --omit=dev || npm install --omit=dev
+
+# Copy only server scanner code and shared pure utility/type modules
+COPY server/scanner ./server/scanner
+COPY src/types ./src/types
+COPY src/data ./src/data
+COPY src/utils ./src/utils
+COPY tsconfig.json ./
+
+# Add production-only runtime deps inside your upgraded Blaze deployment wrapper:
+#   firebase-admin google-auth-library tsx
+USER node
+ENV NODE_ENV=production
+ENV PORT=8080
+EXPOSE 8080
+
+# Create a thin bootstrap in your upgraded Blaze project that initializes
+# firebase-admin + OIDC verification and calls startCloudRunServer() from
+# server/scanner/cloudRunEntrypoint.ts, then pass it as CMD:
+CMD ["npx", "tsx", "server/scanner/blazeBootstrap.ts"]

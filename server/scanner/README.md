@@ -1,39 +1,39 @@
-# SarkariPath Automated Portal Scanner (Scaffold Only — NOT Deployed)
+# Automated Official Job Discovery Pipeline (`server/scanner/`)
 
-**Status:** This backend scanner is **not deployed and not currently operational**. All job notifications bundled in the frontend are explicitly tagged as `Sample / Demo Data`, `Pending Verification`, or `Expired`.
+This directory contains the storage-agnostic backend pipeline for discovering, validating, deduplicating, reconciling, and matching official Indian government recruitment notifications.
 
-## Target Architecture
-- **Runtime:** Google Cloud Run (Node.js + `firebase-admin`, separate private service).
-- **Scheduler:** Google Cloud Scheduler triggering daily at **6:00 PM IST** (`0 18 * * *`, time zone `Asia/Kolkata`).
-- **Firestore Collections:**
-  - `/sources/{sourceId}` — Registry of verified official Indian government recruitment portals (read-only from client).
-  - `/jobs/{jobId}` — Extracted notices saved with `verificationStatus: 'Pending Verification'` and `isPublished: false` until verified, then promoted to `Verified Official Notification` + `isPublished: true`.
-  - `/scanRuns/{runId}` — Execution logs and error diagnostics (client access completely denied in `firestore.rules`).
+> **Current Status:** **Implemented and unit-tested locally — NOT deployed to a live cloud schedule.**  
+> Your current Firebase project (`smooth-streamer-2c43l`) is a Starter Tier project without Cloud Billing or IAM access, so Cloud Functions / Cloud Run / Cloud Scheduler and Admin SDK Firestore writes cannot be deployed from here. See [`DEPLOYMENT.md`](./DEPLOYMENT.md) for the exact upgrade and deployment steps.
 
-## Compliance & Safety Rules
-- Respect `robots.txt` and per-domain rate limits (`minDelayBetweenSameDomainMs: 3000`).
-- Prefer Official APIs, RSS feeds, and permitted HTML notice boards.
-- **Never** bypass CAPTCHAs, login walls, or access restrictions; route blocked portals (e.g., SSC/CAPTCHA portals) to `Manual PDF Review`.
-- Deduplicate using SHA-256 hash of `sourceId | advtNumber | title | officialUrl`.
-- Flag notices containing `corrigendum`, `addendum`, `extended`, `revised`, or `cancelled` for priority review.
+## Modules
 
-## Optional PDF Extraction
-When adding structured extraction from official PDFs on the backend:
-- Keep `GEMINI_API_KEY` strictly in server-side Cloud Run secrets (never in the frontend).
-- Store extracted candidate fields with `verificationStatus: 'Pending Verification'` until verified against the source PDF before publishing.
+| File | Responsibility |
+| --- | --- |
+| `scannerConfig.ts` | Schedule (`0 18 * * *`, `Asia/Kolkata`), HTTP/compliance limits, official hostname allowlist derived from `OFFICIAL_SOURCES`, evidence & alert types, and storage-agnostic `ScannerRepository` contract. |
+| `compliance.ts` | Official Indian government URL & hostname validation (blocks unsafe schemes, credentials, loopback/private/metadata IPs, and non-official hosts), RFC 9309 `robots.txt` parser & matcher, per-domain rate limiter, and CAPTCHA/login-wall challenge detector. |
+| `feedParser.ts` | Pure TypeScript parsers for RSS 2.0, Atom, Official JSON APIs, and permitted HTML notice boards. Aborts cleanly on CAPTCHA/login gates and filters every discovered link through `isAllowedOfficialUrl()`. |
+| `extractor.ts` | Deterministic extraction of advertisement number, post name, vacancies, pay scale, dates, age limits & category relaxations, application fees/exemptions, education, engineering/diploma branches, and selection stages with field-level evidence snippets. Optional server-side Gemini fallback (`process.env.GEMINI_API_KEY`) never auto-verifies AI-assisted fields. |
+| `verifier.ts` | Strict verification gate (`Verified Official Notification` vs `Pending Verification`, `Expired`, `Cancelled`, `Sample / Demo Data`), SHA-256 + catalog similarity deduplication, corrigendum / deadline extension / cancellation reconciliation, and daily expiration sweep. |
+| `matchingService.ts` | Server-side batch matching reusing `src/utils/eligibility.ts` (`evaluateEligibility`) plus deterministic, deduplicated daily personalized alert generation (`match`, `deadline`, `corrigendum`, `status_change`). |
+| `scannerService.ts` | Full orchestrator (`runDiscoveryPipeline`), redirect-validated `fetchWithRetry`, `InMemoryScannerRepository`, and legacy `dryRunScanSource` helper. |
 
-## Required External Setup Before Going Live
-1. Enable Cloud Billing, Cloud Run API, and Cloud Scheduler API on your GCP/Firebase project (`smooth-streamer-2c43l`).
-2. Create a dedicated least-privilege service account with Firestore read/write access for `/sources`, `/jobs`, and `/scanRuns`.
-3. Seed `/sources` from `src/data/officialSources.ts` via an Admin SDK script.
-4. Build and deploy an Express/HTTP Cloud Run container wrapping `scannerService.ts` with OIDC-authenticated `POST /run-daily-scan`.
-5. Configure Cloud Scheduler job:
-   ```bash
-   gcloud scheduler jobs create http sarkaripath-daily-scan \
-     --schedule="0 18 * * *" \
-     --time-zone="Asia/Kolkata" \
-     --uri="https://YOUR-CLOUD-RUN-URL/run-daily-scan" \
-     --http-method=POST \
-     --oidc-service-account-email="YOUR-SCHEDULER-SA@smooth-streamer-2c43l.iam.gserviceaccount.com"
-   ```
-6. Review and test `firestore.rules` before promoting verified notices to live users.
+## Verification Rules (Enforced Automatically)
+
+- **Official sources only:** Only hostnames from `OFFICIAL_SOURCES` or `.gov.in` / `.nic.in` are permitted (including redirect hops).
+- **Zero bypass:** `robots.txt` Disallow rules, CAPTCHA pages, and login walls stop scanning cleanly (`skipped_policy` / `blocked_access`).
+- **No fabricated or unverified publishing:** Notices missing official PDF evidence, closing date, advertisement number, or containing AI-assisted fields remain `Pending Verification` with `isPublished: false`.
+- **Sample isolation:** `Sample / Demo Data` records are never promoted to `Verified Official Notification` and are excluded from automated personalized match alerts.
+- **No duplicate notices or alerts:** Content hashing + duplicate catalog matching prevent duplicate job records; deterministic alert IDs prevent repeat daily notifications.
+
+## Running Automated Tests Locally
+
+```bash
+npx tsx scripts/test-eligibility.ts
+npx tsx scripts/test-job-system.ts
+npx tsx scripts/test-scanner-pipeline.ts
+```
+
+## Notes
+
+- No `firebase-admin` imports exist in runtime code. Do not import modules from `server/scanner/` into frontend React components.
+- For production deployment instructions, see [`DEPLOYMENT.md`](./DEPLOYMENT.md).
