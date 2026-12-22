@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -14,16 +14,21 @@ import { ProfileView } from './components/ProfileView';
 import { TrackerView } from './components/TrackerView';
 import { NotificationsView } from './components/NotificationsView';
 import { SourcesView } from './components/SourcesView';
-import { JobDetailDrawer } from './components/JobDetailDrawer';
+import { JobDetailView } from './components/JobDetailView';
+import { AdminView } from './components/AdminView';
 import { JOBS_CATALOG } from './data/jobsData';
 import { createEmptyProfile } from './data/indianStates';
 import {
+  createAdminJob,
+  deleteAdminJob,
   ensureUserProfile,
+  fetchAllJobsForAdmin,
   fetchNotificationStates,
   fetchPublishedJobs,
   fetchTrackedJobs,
   saveTrackedJob,
   setNotificationReadState,
+  updateAdminJob,
   updateUserProfile,
 } from './lib/firestoreService';
 import {
@@ -38,6 +43,7 @@ import type {
   EligibilityResult,
   JobNotification,
   JobTrackingRecord,
+  JobVerificationHistoryEntry,
   StudentProfile,
 } from './types';
 
@@ -54,13 +60,25 @@ function extractErrorMessage(error: unknown): string {
 }
 
 function AuthenticatedWorkspace() {
-  const { user, emailVerified, signOut, resendVerificationEmail, refreshUser } = useAuth();
+  const {
+    user,
+    emailVerified,
+    isAdmin,
+    adminChecked,
+    signOut,
+    resendVerificationEmail,
+    refreshUser,
+    refreshAdminStatus,
+  } = useAuth();
   const [activeRoute, setActiveRoute] = useState<ActiveRoute>('dashboard');
+  const [previousRoute, setPreviousRoute] = useState<ActiveRoute>('dashboard');
   const [loadingData, setLoadingData] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [profile, setProfile] = useState<StudentProfile | null>(null);
   const [firestoreJobs, setFirestoreJobs] = useState<JobNotification[]>([]);
+  const [adminJobs, setAdminJobs] = useState<JobNotification[]>([]);
+  const [loadingAdminJobs, setLoadingAdminJobs] = useState(false);
   const [trackedMap, setTrackedMap] = useState<Record<string, JobTrackingRecord>>({});
   const [readMap, setReadMap] = useState<Record<string, boolean>>({});
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -71,12 +89,12 @@ function AuthenticatedWorkspace() {
   const userDisplayName = user?.displayName || '';
   const userEmail = user?.email || '';
 
-  const showToast = (message: string) => {
+  const showToast = useCallback((message: string) => {
     setToast(message);
     window.setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
-    }, 3200);
-  };
+    }, 3600);
+  }, []);
 
   useEffect(() => {
     if (!uid) return;
@@ -114,7 +132,29 @@ function AuthenticatedWorkspace() {
     };
   }, [uid, userDisplayName, userEmail, reloadNonce]);
 
-  // Merge verified Firestore `/jobs` records ahead of bundled reference catalog (by id)
+  const loadAdminJobs = useCallback(async () => {
+    if (!isAdmin) return;
+    setLoadingAdminJobs(true);
+    try {
+      const list = await fetchAllJobsForAdmin();
+      setAdminJobs(list);
+      setFirestoreJobs(list.filter((j) => j.isPublished));
+    } catch (error) {
+      showToast(extractErrorMessage(error));
+    } finally {
+      setLoadingAdminJobs(false);
+    }
+  }, [isAdmin, showToast]);
+
+  useEffect(() => {
+    if (isAdmin && adminChecked) {
+      void loadAdminJobs();
+    } else if (!isAdmin) {
+      setAdminJobs([]);
+    }
+  }, [isAdmin, adminChecked, loadAdminJobs]);
+
+  // Merge published Firestore `/jobs` ahead of bundled reference catalog (by id)
   const catalogJobs = useMemo(() => {
     if (firestoreJobs.length === 0) return JOBS_CATALOG;
     const byId = new Map<string, JobNotification>();
@@ -122,6 +162,15 @@ function AuthenticatedWorkspace() {
     for (const j of firestoreJobs) byId.set(j.id, j);
     return Array.from(byId.values());
   }, [firestoreJobs]);
+
+  // When an admin previews an unpublished draft, resolve it from adminJobs too
+  const allResolvableJobs = useMemo(() => {
+    if (!isAdmin || adminJobs.length === 0) return catalogJobs;
+    const byId = new Map<string, JobNotification>();
+    for (const j of catalogJobs) byId.set(j.id, j);
+    for (const j of adminJobs) byId.set(j.id, j);
+    return Array.from(byId.values());
+  }, [catalogJobs, adminJobs, isAdmin]);
 
   const effectiveProfile = useMemo(
     () => profile ?? createEmptyProfile(userDisplayName, userEmail),
@@ -135,11 +184,11 @@ function AuthenticatedWorkspace() {
 
   const resultsMap = useMemo(() => {
     const map: Record<string, EligibilityResult> = {};
-    for (const job of catalogJobs) {
+    for (const job of allResolvableJobs) {
       map[job.id] = evaluateEligibility(effectiveProfile, job);
     }
     return map;
-  }, [catalogJobs, effectiveProfile]);
+  }, [allResolvableJobs, effectiveProfile]);
 
   const alerts = useMemo(
     () =>
@@ -156,6 +205,13 @@ function AuthenticatedWorkspace() {
     () => alerts.filter((a) => !readMap[a.id]).length,
     [alerts, readMap]
   );
+
+  const handleOpenJob = (jobId: string, origin?: ActiveRoute) => {
+    setPreviousRoute(origin ?? (activeRoute === 'job-detail' ? previousRoute : activeRoute));
+    setSelectedJobId(jobId);
+    setActiveRoute('job-detail');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const handleSaveProfile = async (next: StudentProfile, successMessage?: string) => {
     if (!uid) return;
@@ -186,7 +242,7 @@ function AuthenticatedWorkspace() {
     if (!uid) return;
     const existsAlready = Boolean(trackedMap[jobId]);
     const existing = trackedMap[jobId];
-    const job = catalogJobs.find((j) => j.id === jobId);
+    const job = allResolvableJobs.find((j) => j.id === jobId);
     const enriched = {
       ...record,
       jobTitle: job?.title ?? existing?.jobTitle,
@@ -285,10 +341,83 @@ function AuthenticatedWorkspace() {
     }
   };
 
+  const handleCreateAdminJob = async (job: JobNotification, actionNote: string) => {
+    if (!uid) return;
+    setSaving(true);
+    try {
+      const created = await createAdminJob(job, { uid, email: userEmail }, actionNote);
+      setAdminJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)]);
+      if (created.isPublished) {
+        setFirestoreJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)]);
+      }
+      showToast('Recruitment notification created.');
+    } catch (error) {
+      showToast(extractErrorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUpdateAdminJob = async (
+    job: JobNotification,
+    existing: JobNotification,
+    action: JobVerificationHistoryEntry['action'],
+    actionNote: string
+  ) => {
+    if (!uid) return;
+    setSaving(true);
+    try {
+      const updated = await updateAdminJob(
+        job,
+        existing,
+        { uid, email: userEmail },
+        action,
+        actionNote
+      );
+      setAdminJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      setFirestoreJobs((prev) => {
+        const rest = prev.filter((j) => j.id !== updated.id);
+        return updated.isPublished ? [updated, ...rest] : rest;
+      });
+      showToast('Notification updated.');
+    } catch (error) {
+      showToast(extractErrorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteAdminJob = async (jobId: string) => {
+    setSaving(true);
+    try {
+      await deleteAdminJob(jobId);
+      setAdminJobs((prev) => prev.filter((j) => j.id !== jobId));
+      setFirestoreJobs((prev) => prev.filter((j) => j.id !== jobId));
+      if (selectedJobId === jobId) {
+        setSelectedJobId(null);
+        setActiveRoute('admin');
+      }
+      showToast('Notification deleted.');
+    } catch (error) {
+      showToast(extractErrorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const selectedJob = useMemo(
-    () => catalogJobs.find((j) => j.id === selectedJobId) ?? null,
-    [catalogJobs, selectedJobId]
+    () => allResolvableJobs.find((j) => j.id === selectedJobId) ?? null,
+    [allResolvableJobs, selectedJobId]
   );
+
+  const backLabel =
+    previousRoute === 'admin'
+      ? 'Back to Admin Console'
+      : previousRoute === 'tracker'
+      ? 'Back to My Applications'
+      : previousRoute === 'notifications'
+      ? 'Back to Notifications'
+      : 'Back to Dashboard';
 
   if (loadingData) {
     return (
@@ -304,10 +433,14 @@ function AuthenticatedWorkspace() {
   return (
     <AppShell
       activeRoute={activeRoute}
-      onNavigate={setActiveRoute}
+      onNavigate={(route) => {
+        setActiveRoute(route);
+        if (route !== 'job-detail') setPreviousRoute(route);
+      }}
       userName={effectiveProfile.fullName || 'Student'}
       userEmail={effectiveProfile.email || user?.email || ''}
       emailVerified={emailVerified}
+      isAdmin={isAdmin}
       unreadCount={unreadCount}
       profileCompletion={profileCompletion}
       onResendVerification={async () => {
@@ -361,7 +494,7 @@ function AuthenticatedWorkspace() {
           jobs={catalogJobs}
           resultsMap={resultsMap}
           trackedMap={trackedMap}
-          onSelectJob={setSelectedJobId}
+          onSelectJob={(jobId) => handleOpenJob(jobId, 'dashboard')}
           onToggleSave={handleToggleSave}
           onNavigate={setActiveRoute}
         />
@@ -372,7 +505,7 @@ function AuthenticatedWorkspace() {
           jobs={catalogJobs}
           resultsMap={resultsMap}
           trackedMap={trackedMap}
-          onSelectJob={setSelectedJobId}
+          onSelectJob={(jobId) => handleOpenJob(jobId, 'tracker')}
           onUpdateStage={handleUpdateStage}
           onRemoveTracked={handleRemoveTracked}
           onBrowseDashboard={() => setActiveRoute('dashboard')}
@@ -385,7 +518,7 @@ function AuthenticatedWorkspace() {
           readMap={readMap}
           onMarkRead={handleMarkRead}
           onMarkAllRead={handleMarkAllRead}
-          onOpenJob={(jobId) => setSelectedJobId(jobId)}
+          onOpenJob={(jobId) => handleOpenJob(jobId, 'notifications')}
           onOpenProfile={() => setActiveRoute('profile')}
           onOpenSources={() => setActiveRoute('sources')}
         />
@@ -401,19 +534,43 @@ function AuthenticatedWorkspace() {
         />
       )}
 
-      <JobDetailDrawer
-        job={selectedJob}
-        result={selectedJob ? resultsMap[selectedJob.id] : null}
-        tracking={selectedJob ? trackedMap[selectedJob.id] : undefined}
-        saving={saving}
-        onClose={() => setSelectedJobId(null)}
-        onSaveTracking={handleSaveTracking}
-      />
+      {activeRoute === 'job-detail' && selectedJob && resultsMap[selectedJob.id] && (
+        <JobDetailView
+          job={selectedJob}
+          result={resultsMap[selectedJob.id]}
+          tracking={trackedMap[selectedJob.id]}
+          saving={saving}
+          backLabel={backLabel}
+          onBack={() => setActiveRoute(previousRoute)}
+          onToggleSave={handleToggleSave}
+          onSaveTracking={handleSaveTracking}
+        />
+      )}
+
+      {activeRoute === 'admin' && (
+        <AdminView
+          userUid={uid ?? ''}
+          userEmail={userEmail}
+          emailVerified={emailVerified}
+          isAdmin={isAdmin}
+          adminChecked={adminChecked}
+          adminJobs={adminJobs}
+          loadingAdminJobs={loadingAdminJobs}
+          saving={saving}
+          onRefreshAdminStatus={refreshAdminStatus}
+          onRefreshAdminJobs={loadAdminJobs}
+          onCreateJob={handleCreateAdminJob}
+          onUpdateJob={handleUpdateAdminJob}
+          onDeleteJob={handleDeleteAdminJob}
+          onPreviewJob={(jobId) => handleOpenJob(jobId, 'admin')}
+          onNotify={showToast}
+        />
+      )}
 
       {toast && (
         <div
           role="status"
-          className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-2 bg-slate-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg"
+          className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-2 bg-slate-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg max-w-md"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toast}</span>

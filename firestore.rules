@@ -32,6 +32,17 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/users/$(userId));
     }
 
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true
+        || (
+          request.auth.token.get('email_verified', false) == true
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', false) == true
+        )
+      );
+    }
+
     function isValidQualificationEntry(e) {
       return e is map
         && e.size() == 4
@@ -255,6 +266,127 @@ service cloud.firestore {
         && (data.updatedAt == request.time || data.updatedAt is timestamp);
     }
 
+    function isValidJobAgeRelaxations(ar) {
+      return ar is map
+        && ar.size() == 6
+        && isValidRangeNumber(ar['OBC-NCL'], 30)
+        && isValidRangeNumber(ar.SC, 30)
+        && isValidRangeNumber(ar.ST, 30)
+        && isValidRangeNumber(ar.EWS, 30)
+        && isValidRangeNumber(ar.PwBD, 30)
+        && isValidRangeNumber(ar.ExServicemen, 30);
+    }
+
+    function isValidJobRecord(data, jobId) {
+      let keys = data.keys();
+      let vs = data.verificationStatus;
+      let oUrl = data.get('officialUrl', '');
+      let pUrl = data.get('officialPdfUrl', '');
+      let aUrl = data.get('applicationUrl', '');
+      let lvd = data.get('lastVerifiedDate', '');
+      let vUid = data.get('verifiedByUid', '');
+      let hist = data.get('verificationHistory', []);
+      let es = data.get('eligibleStates', 'All India');
+      return keys.hasAll([
+          'id',
+          'title',
+          'organization',
+          'recruitmentCategory',
+          'verificationStatus',
+          'recruitmentStatus',
+          'isPublished',
+          'createdAt',
+          'updatedAt'
+        ])
+        && keys.hasOnly([
+          'id', 'title', 'department', 'postName', 'organization', 'shortOrg',
+          'recruitmentCategory', 'advtNumber', 'level', 'state', 'district',
+          'jobLocation', 'eligibleStates', 'domicileRuleSummary', 'vacancies',
+          'payScale', 'notificationDate', 'publicationDate', 'applicationStartDate',
+          'applicationEndDate', 'examDateLabel', 'ageCutoffDate', 'educationCutoffDate',
+          'minAge', 'maxAgeGeneral', 'ageRelaxations', 'minEducation', 'allowedStreams',
+          'courseAndBranchRequirements', 'minPercentageGeneral', 'minPercentageReserved',
+          'allowsFinalYear', 'experienceRequiredYears', 'experienceNote', 'requiredSkills',
+          'requiredDocuments', 'genderRestriction', 'feeGeneral', 'feeOBC', 'feeEWS',
+          'feeSCST', 'feeFemaleExempt', 'feePwBDExempt', 'maxAttemptsGeneral',
+          'maxAttemptsOBC', 'selectionStages', 'physicalNote', 'summary', 'officialUrl',
+          'officialPdfUrl', 'applicationUrl', 'sourceId', 'portalSourceName',
+          'lastVerifiedDate', 'verificationStatus', 'recruitmentStatus', 'isPublished',
+          'verificationNotes', 'verifiedByUid', 'verifiedByEmail', 'verificationHistory',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == jobId
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 220
+        && data.organization is string && data.organization.size() >= 2 && data.organization.size() <= 180
+        && isValidOptStr(data.get('department', ''), 160)
+        && isValidOptStr(data.get('postName', ''), 160)
+        && isValidOptStr(data.get('shortOrg', ''), 40)
+        && data.recruitmentCategory is string && data.recruitmentCategory.size() >= 2 && data.recruitmentCategory.size() <= 80
+        && isValidOptStr(data.get('advtNumber', ''), 100)
+        && data.get('level', 'Central') in ['Central', 'State', 'District']
+        && isValidOptStr(data.get('state', ''), 80)
+        && isValidOptStr(data.get('district', ''), 80)
+        && isValidOptStr(data.get('jobLocation', ''), 160)
+        && (es == 'All India' || (es is list && es.size() <= 36))
+        && isValidOptStr(data.get('domicileRuleSummary', ''), 400)
+        && isValidOptionalNumber(data.get('vacancies', null), 2000000)
+        && isValidOptStr(data.get('payScale', ''), 200)
+        && isValidOptStr(data.get('notificationDate', ''), 10)
+        && isValidOptStr(data.get('publicationDate', ''), 10)
+        && isValidOptStr(data.get('applicationStartDate', ''), 10)
+        && isValidOptStr(data.get('applicationEndDate', ''), 10)
+        && isValidOptStr(data.get('examDateLabel', ''), 120)
+        && isValidOptStr(data.get('ageCutoffDate', ''), 10)
+        && isValidOptStr(data.get('educationCutoffDate', ''), 10)
+        && isValidOptionalNumber(data.get('minAge', null), 65)
+        && isValidOptionalNumber(data.get('maxAgeGeneral', null), 70)
+        && (!('ageRelaxations' in data) || isValidJobAgeRelaxations(data.ageRelaxations))
+        && data.get('minEducation', 'Graduate') in ['10th', '12th', 'ITI', 'Diploma', 'Graduate', 'Postgraduate', 'Doctorate']
+        && (data.get('allowedStreams', ['Any']) is list && data.get('allowedStreams', ['Any']).size() <= 12)
+        && isValidOptStr(data.get('courseAndBranchRequirements', ''), 400)
+        && isValidRangeNumber(data.get('minPercentageGeneral', 0), 100)
+        && isValidRangeNumber(data.get('minPercentageReserved', 0), 100)
+        && data.get('allowsFinalYear', false) is bool
+        && isValidRangeNumber(data.get('experienceRequiredYears', 0), 40)
+        && isValidOptStr(data.get('experienceNote', ''), 400)
+        && (data.get('requiredSkills', []) is list && data.get('requiredSkills', []).size() <= 30)
+        && (data.get('requiredDocuments', []) is list && data.get('requiredDocuments', []).size() <= 30)
+        && data.get('genderRestriction', 'Any') in ['Any', 'Male Only', 'Female Only']
+        && isValidOptionalNumber(data.get('feeGeneral', null), 25000)
+        && isValidOptionalNumber(data.get('feeOBC', null), 25000)
+        && isValidOptionalNumber(data.get('feeEWS', null), 25000)
+        && isValidOptionalNumber(data.get('feeSCST', null), 25000)
+        && data.get('feeFemaleExempt', false) is bool
+        && data.get('feePwBDExempt', false) is bool
+        && isValidOptionalNumber(data.get('maxAttemptsGeneral', null), 50)
+        && isValidOptionalNumber(data.get('maxAttemptsOBC', null), 50)
+        && (data.get('selectionStages', []) is list && data.get('selectionStages', []).size() <= 15)
+        && isValidOptStr(data.get('physicalNote', ''), 500)
+        && isValidOptStr(data.get('summary', ''), 2000)
+        && oUrl is string && oUrl.size() <= 500 && (oUrl == '' || oUrl.matches('^https?://.+'))
+        && pUrl is string && pUrl.size() <= 500 && (pUrl == '' || pUrl.matches('^https?://.+'))
+        && aUrl is string && aUrl.size() <= 500 && (aUrl == '' || aUrl.matches('^https?://.+'))
+        && isValidOptStr(data.get('sourceId', ''), 100)
+        && isValidOptStr(data.get('portalSourceName', ''), 120)
+        && lvd is string && lvd.matches('^([0-9]{4}-[0-9]{2}-[0-9]{2})?$')
+        && vs in ['Sample / Demo Data', 'Pending Verification', 'Verified Official Notification', 'Expired', 'Cancelled']
+        && data.recruitmentStatus in ['Active', 'Upcoming', 'Closed', 'Cancelled']
+        && data.isPublished is bool
+        && isValidOptStr(data.get('verificationNotes', ''), 1000)
+        && vUid is string && vUid.size() <= 128
+        && isValidOptStr(data.get('verifiedByEmail', ''), 160)
+        && hist is list && hist.size() <= 25
+        && isValidOptStr(data.get('createdByUid', ''), 128)
+        && (vs != 'Verified Official Notification' || (
+          oUrl.matches('^https?://.+')
+          && pUrl.matches('^https?://.+')
+          && lvd.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && vUid.size() >= 1
+        ))
+        && (data.createdAt == request.time || data.createdAt is timestamp)
+        && (data.updatedAt == request.time || data.updatedAt is timestamp);
+    }
+
     // --- Collection: Private Student Profiles (PII isolated to owner) ---
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -337,11 +469,29 @@ service cloud.firestore {
       }
     }
 
-    // --- Collection: Published Official Government Job Notifications (Admin/Scheduler writes only) ---
-    match /jobs/{jobId} {
-      allow get: if isValidId(jobId) && isSignedIn() && existing().isPublished == true;
-      allow list: if isSignedIn() && resource.data.isPublished == true;
+    // --- Collection: Server-Provisioned Admin Allowlist (Console / Admin SDK writes only) ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && isOwner(adminUid);
+      allow list: if false;
       allow create, update, delete: if false;
+    }
+
+    // --- Collection: Central Government Job Notifications (Admin writes only) ---
+    match /jobs/{jobId} {
+      allow get: if isValidId(jobId) && isSignedIn() && (existing().isPublished == true || isAdmin());
+      allow list: if isSignedIn() && (resource.data.isPublished == true || isAdmin());
+      allow create: if isValidId(jobId)
+        && isAdmin()
+        && isValidJobRecord(incoming(), jobId);
+      allow update: if isValidId(jobId)
+        && isAdmin()
+        && isValidJobRecord(incoming(), jobId)
+        && (
+          !('createdAt' in existing())
+          || !(existing().createdAt is timestamp)
+          || incoming().createdAt == existing().createdAt
+        );
+      allow delete: if isValidId(jobId) && isAdmin();
     }
 
     // --- Collection: Official Recruitment Source Registry (Admin/Scheduler writes only) ---

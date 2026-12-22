@@ -186,18 +186,114 @@
       },
       "required": ["ownerId", "notifId", "read", "updatedAt"]
     },
-    "JobNotification": {
-      "title": "JobNotification",
-      "description": "Published government job notification document maintained exclusively by the backend scheduler/admin SDK.",
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-provisioned administrator allowlist entry created only via Firebase Console or Admin SDK on upgraded projects. Completely read-only from client SDKs (owner may read own doc only).",
       "type": "object",
       "properties": {
-        "title": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "organization": { "type": "string", "minLength": 2, "maxLength": 160 },
-        "recruitmentCategory": { "type": "string", "minLength": 2, "maxLength": 80 },
-        "verificationStatus": { "type": "string", "maxLength": 60 },
-        "isPublished": { "type": "boolean" }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin", "super_admin"] },
+        "active": { "type": "boolean" },
+        "grantedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["title", "organization", "recruitmentCategory", "isPublished"]
+      "required": ["active"]
+    },
+    "JobNotification": {
+      "title": "JobNotification",
+      "description": "Government job notification document managed exclusively by verified administrators via Firestore rules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 100, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 220 },
+        "department": { "type": "string", "maxLength": 160 },
+        "postName": { "type": "string", "maxLength": 160 },
+        "organization": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "shortOrg": { "type": "string", "maxLength": 40 },
+        "recruitmentCategory": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "advtNumber": { "type": "string", "maxLength": 100 },
+        "level": { "type": "string", "enum": ["Central", "State", "District"] },
+        "state": { "type": "string", "maxLength": 80 },
+        "district": { "type": "string", "maxLength": 80 },
+        "jobLocation": { "type": "string", "maxLength": 160 },
+        "eligibleStates": { "description": "Either 'All India' or an array of state/UT names" },
+        "domicileRuleSummary": { "type": "string", "maxLength": 400 },
+        "vacancies": { "type": ["number", "null"] },
+        "payScale": { "type": "string", "maxLength": 200 },
+        "notificationDate": { "type": "string", "maxLength": 10 },
+        "publicationDate": { "type": "string", "maxLength": 10 },
+        "applicationStartDate": { "type": "string", "maxLength": 10 },
+        "applicationEndDate": { "type": "string", "maxLength": 10 },
+        "examDateLabel": { "type": "string", "maxLength": 120 },
+        "ageCutoffDate": { "type": "string", "maxLength": 10 },
+        "educationCutoffDate": { "type": "string", "maxLength": 10 },
+        "minAge": { "type": ["number", "null"] },
+        "maxAgeGeneral": { "type": ["number", "null"] },
+        "ageRelaxations": { "type": "object" },
+        "minEducation": { "type": "string", "enum": ["10th", "12th", "ITI", "Diploma", "Graduate", "Postgraduate", "Doctorate"] },
+        "allowedStreams": { "type": "array", "maxItems": 12 },
+        "courseAndBranchRequirements": { "type": "string", "maxLength": 400 },
+        "minPercentageGeneral": { "type": "number" },
+        "minPercentageReserved": { "type": "number" },
+        "allowsFinalYear": { "type": "boolean" },
+        "experienceRequiredYears": { "type": "number" },
+        "experienceNote": { "type": "string", "maxLength": 400 },
+        "requiredSkills": { "type": "array", "maxItems": 30 },
+        "requiredDocuments": { "type": "array", "maxItems": 30 },
+        "genderRestriction": { "type": "string", "enum": ["Any", "Male Only", "Female Only"] },
+        "feeGeneral": { "type": ["number", "null"] },
+        "feeOBC": { "type": ["number", "null"] },
+        "feeEWS": { "type": ["number", "null"] },
+        "feeSCST": { "type": ["number", "null"] },
+        "feeFemaleExempt": { "type": "boolean" },
+        "feePwBDExempt": { "type": "boolean" },
+        "maxAttemptsGeneral": { "type": ["number", "null"] },
+        "maxAttemptsOBC": { "type": ["number", "null"] },
+        "selectionStages": { "type": "array", "maxItems": 15 },
+        "physicalNote": { "type": "string", "maxLength": 500 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "officialUrl": { "type": "string", "maxLength": 500 },
+        "officialPdfUrl": { "type": "string", "maxLength": 500 },
+        "applicationUrl": { "type": "string", "maxLength": 500 },
+        "sourceId": { "type": "string", "maxLength": 100 },
+        "portalSourceName": { "type": "string", "maxLength": 120 },
+        "lastVerifiedDate": { "type": "string", "maxLength": 10 },
+        "verificationStatus": {
+          "type": "string",
+          "enum": [
+            "Verified Official Notification",
+            "Pending Verification",
+            "Sample / Demo Data",
+            "Expired",
+            "Cancelled"
+          ]
+        },
+        "recruitmentStatus": {
+          "type": "string",
+          "enum": ["Active", "Upcoming", "Closed", "Cancelled"]
+        },
+        "isPublished": { "type": "boolean" },
+        "verificationNotes": { "type": "string", "maxLength": 1000 },
+        "verifiedByUid": { "type": "string", "maxLength": 128 },
+        "verifiedByEmail": { "type": "string", "maxLength": 160 },
+        "verificationHistory": {
+          "type": "array",
+          "maxItems": 25,
+          "description": "Audit log of verification, publish, and lifecycle actions."
+        },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "title",
+        "organization",
+        "recruitmentCategory",
+        "verificationStatus",
+        "recruitmentStatus",
+        "isPublished"
+      ]
     },
     "OfficialRecruitmentSource": {
       "title": "OfficialRecruitmentSource",
@@ -240,9 +336,13 @@
       "schema": { "$ref": "#/entities/NotificationState" },
       "description": "User's read state records for eligibility and deadline alerts."
     },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-provisioned administrator allowlist (owner read-only, client writes denied)."
+    },
     "/jobs/{jobId}": {
       "schema": { "$ref": "#/entities/JobNotification" },
-      "description": "Published official government job notifications (read-only from client)."
+      "description": "Central government job notifications (published read by signed-in users; create/update/delete by verified admins only)."
     },
     "/sources/{sourceId}": {
       "schema": { "$ref": "#/entities/OfficialRecruitmentSource" },

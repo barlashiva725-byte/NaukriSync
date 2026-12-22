@@ -22,6 +22,12 @@ import {
   RECRUITMENT_CATEGORIES,
 } from '../data/indianStates';
 import { BLUEPRINT_CONSTRAINTS, sanitizeProfileForFirestore } from '../utils/validation';
+import {
+  appendVerificationHistory,
+  buildHistoryEntry,
+  sanitizeJobForFirestore,
+  sanitizeSafeUrl,
+} from '../utils/jobValidation';
 import type {
   ApplicationStage,
   Category,
@@ -32,6 +38,7 @@ import type {
   Gender,
   JobNotification,
   JobTrackingRecord,
+  JobVerificationHistoryEntry,
   Nationality,
   RecruitmentCategory,
   StudentProfile,
@@ -719,29 +726,338 @@ export async function setNotificationReadState(
 }
 
 /**
- * Reads published official notifications from Firestore `/jobs` if populated by the backend scheduler.
- * Safely returns an empty array if the collection is not yet populated.
+ * Normalizes a Firestore `/jobs/{jobId}` document into a safe, complete `JobNotification`.
+ */
+function parseJobRecord(id: string, raw: Record<string, unknown>): JobNotification | null {
+  const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+  const organization = typeof raw.organization === 'string' ? raw.organization.trim() : '';
+  const rawCategory = typeof raw.recruitmentCategory === 'string' ? raw.recruitmentCategory : '';
+  if (!title || !organization || !rawCategory) return null;
+
+  const recruitmentCategory: RecruitmentCategory = RECRUITMENT_CATEGORIES.includes(
+    rawCategory as RecruitmentCategory
+  )
+    ? (rawCategory as RecruitmentCategory)
+    : 'Other government departments';
+
+  const rawLevel = typeof raw.level === 'string' ? raw.level : 'Central';
+  const level: JobNotification['level'] =
+    rawLevel === 'State' || rawLevel === 'District' ? rawLevel : 'Central';
+
+  const rawMinEdu = typeof raw.minEducation === 'string' ? raw.minEducation : 'Graduate';
+  const minEducation: Exclude<EducationLevel, ''> = EDUCATION_LEVELS.includes(
+    rawMinEdu as Exclude<EducationLevel, ''>
+  )
+    ? (rawMinEdu as Exclude<EducationLevel, ''>)
+    : 'Graduate';
+
+  const allowedStreams: Exclude<DegreeStream, ''>[] = Array.isArray(raw.allowedStreams)
+    ? raw.allowedStreams.filter((s): s is Exclude<DegreeStream, ''> =>
+        DEGREE_STREAMS.includes(s as Exclude<DegreeStream, ''>)
+      )
+    : ['Any'];
+
+  const rawRelax = (
+    raw.ageRelaxations && typeof raw.ageRelaxations === 'object' ? raw.ageRelaxations : {}
+  ) as Record<string, unknown>;
+
+  const rawVs = typeof raw.verificationStatus === 'string' ? raw.verificationStatus : '';
+  const verificationStatus: JobNotification['verificationStatus'] = (
+    [
+      'Sample / Demo Data',
+      'Pending Verification',
+      'Verified Official Notification',
+      'Expired',
+      'Cancelled',
+    ] as JobNotification['verificationStatus'][]
+  ).includes(rawVs as JobNotification['verificationStatus'])
+    ? (rawVs as JobNotification['verificationStatus'])
+    : 'Pending Verification';
+
+  const rawRs = typeof raw.recruitmentStatus === 'string' ? raw.recruitmentStatus : '';
+  const recruitmentStatus: JobNotification['recruitmentStatus'] = (
+    ['Active', 'Upcoming', 'Closed', 'Cancelled'] as JobNotification['recruitmentStatus'][]
+  ).includes(rawRs as JobNotification['recruitmentStatus'])
+    ? (rawRs as JobNotification['recruitmentStatus'])
+    : 'Upcoming';
+
+  const numOrNull = (val: unknown): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const strList = (val: unknown): string[] =>
+    Array.isArray(val) ? val.map((item) => String(item ?? '').trim()).filter(Boolean) : [];
+
+  const rawCreated = raw.createdAt as { toDate?: () => Date } | string | undefined;
+  const rawUpdated = raw.updatedAt as { toDate?: () => Date } | string | undefined;
+
+  const toIso = (val: { toDate?: () => Date } | string | undefined): string => {
+    if (!val) return '';
+    if (typeof val === 'string') return val;
+    if (typeof val.toDate === 'function') return val.toDate().toISOString();
+    return '';
+  };
+
+  const history = Array.isArray(raw.verificationHistory)
+    ? raw.verificationHistory
+        .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+        .map((entry) => ({
+          status: (typeof entry.status === 'string'
+            ? entry.status
+            : 'Pending Verification') as JobNotification['verificationStatus'],
+          action: (typeof entry.action === 'string'
+            ? entry.action
+            : 'updated') as JobVerificationHistoryEntry['action'],
+          note: typeof entry.note === 'string' ? entry.note : '',
+          byUid: typeof entry.byUid === 'string' ? entry.byUid : '',
+          byEmail: typeof entry.byEmail === 'string' ? entry.byEmail : '',
+          at: typeof entry.at === 'string' ? entry.at : '',
+        }))
+    : [];
+
+  return {
+    id,
+    title,
+    department: typeof raw.department === 'string' ? raw.department : '',
+    postName: typeof raw.postName === 'string' ? raw.postName : '',
+    organization,
+    shortOrg:
+      typeof raw.shortOrg === 'string' && raw.shortOrg.trim()
+        ? raw.shortOrg
+        : organization.slice(0, 18),
+    recruitmentCategory,
+    advtNumber: typeof raw.advtNumber === 'string' ? raw.advtNumber : '',
+    level,
+    state: typeof raw.state === 'string' && raw.state.trim() ? raw.state : 'All India',
+    district: typeof raw.district === 'string' ? raw.district : '',
+    jobLocation:
+      typeof raw.jobLocation === 'string' && raw.jobLocation.trim()
+        ? raw.jobLocation
+        : typeof raw.state === 'string' && raw.state.trim()
+        ? raw.state
+        : 'All India',
+    eligibleStates:
+      raw.eligibleStates === 'All India'
+        ? 'All India'
+        : Array.isArray(raw.eligibleStates)
+        ? strList(raw.eligibleStates)
+        : 'All India',
+    domicileRuleSummary:
+      typeof raw.domicileRuleSummary === 'string' ? raw.domicileRuleSummary : '',
+    vacancies: numOrNull(raw.vacancies),
+    payScale: typeof raw.payScale === 'string' ? raw.payScale : '',
+    notificationDate: typeof raw.notificationDate === 'string' ? raw.notificationDate : '',
+    publicationDate: typeof raw.publicationDate === 'string' ? raw.publicationDate : '',
+    applicationStartDate:
+      typeof raw.applicationStartDate === 'string' ? raw.applicationStartDate : '',
+    applicationEndDate: typeof raw.applicationEndDate === 'string' ? raw.applicationEndDate : '',
+    examDateLabel:
+      typeof raw.examDateLabel === 'string' && raw.examDateLabel.trim()
+        ? raw.examDateLabel
+        : 'To be notified',
+    ageCutoffDate: typeof raw.ageCutoffDate === 'string' ? raw.ageCutoffDate : '',
+    educationCutoffDate:
+      typeof raw.educationCutoffDate === 'string' ? raw.educationCutoffDate : '',
+    minAge: numOrNull(raw.minAge),
+    maxAgeGeneral: numOrNull(raw.maxAgeGeneral),
+    ageRelaxations: {
+      'OBC-NCL': Number(rawRelax['OBC-NCL'] ?? 0) || 0,
+      SC: Number(rawRelax.SC ?? 0) || 0,
+      ST: Number(rawRelax.ST ?? 0) || 0,
+      EWS: Number(rawRelax.EWS ?? 0) || 0,
+      PwBD: Number(rawRelax.PwBD ?? 0) || 0,
+      ExServicemen: Number(rawRelax.ExServicemen ?? 0) || 0,
+    },
+    minEducation,
+    allowedStreams: allowedStreams.length > 0 ? allowedStreams : ['Any'],
+    courseAndBranchRequirements:
+      typeof raw.courseAndBranchRequirements === 'string'
+        ? raw.courseAndBranchRequirements
+        : '',
+    minPercentageGeneral: Number(raw.minPercentageGeneral ?? 0) || 0,
+    minPercentageReserved: Number(raw.minPercentageReserved ?? 0) || 0,
+    allowsFinalYear: Boolean(raw.allowsFinalYear),
+    experienceRequiredYears: Number(raw.experienceRequiredYears ?? 0) || 0,
+    experienceNote: typeof raw.experienceNote === 'string' ? raw.experienceNote : '',
+    requiredSkills: strList(raw.requiredSkills),
+    requiredDocuments: strList(raw.requiredDocuments),
+    genderRestriction:
+      raw.genderRestriction === 'Male Only' || raw.genderRestriction === 'Female Only'
+        ? raw.genderRestriction
+        : 'Any',
+    feeGeneral: numOrNull(raw.feeGeneral),
+    feeOBC: numOrNull(raw.feeOBC),
+    feeEWS: numOrNull(raw.feeEWS),
+    feeSCST: numOrNull(raw.feeSCST),
+    feeFemaleExempt: Boolean(raw.feeFemaleExempt),
+    feePwBDExempt: Boolean(raw.feePwBDExempt),
+    maxAttemptsGeneral: numOrNull(raw.maxAttemptsGeneral) ?? undefined,
+    maxAttemptsOBC: numOrNull(raw.maxAttemptsOBC) ?? undefined,
+    selectionStages: strList(raw.selectionStages),
+    physicalNote: typeof raw.physicalNote === 'string' ? raw.physicalNote : '',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    officialUrl: sanitizeSafeUrl(typeof raw.officialUrl === 'string' ? raw.officialUrl : ''),
+    officialPdfUrl: sanitizeSafeUrl(
+      typeof raw.officialPdfUrl === 'string' ? raw.officialPdfUrl : ''
+    ),
+    applicationUrl: sanitizeSafeUrl(
+      typeof raw.applicationUrl === 'string' ? raw.applicationUrl : ''
+    ),
+    sourceId: typeof raw.sourceId === 'string' ? raw.sourceId : '',
+    portalSourceName: typeof raw.portalSourceName === 'string' ? raw.portalSourceName : '',
+    lastVerifiedDate: typeof raw.lastVerifiedDate === 'string' ? raw.lastVerifiedDate : '',
+    verificationStatus,
+    recruitmentStatus,
+    isPublished: Boolean(raw.isPublished),
+    verificationNotes: typeof raw.verificationNotes === 'string' ? raw.verificationNotes : '',
+    verifiedByUid: typeof raw.verifiedByUid === 'string' ? raw.verifiedByUid : '',
+    verifiedByEmail: typeof raw.verifiedByEmail === 'string' ? raw.verifiedByEmail : '',
+    verificationHistory: history,
+    createdByUid: typeof raw.createdByUid === 'string' ? raw.createdByUid : '',
+    createdAt: toIso(rawCreated),
+    updatedAt: toIso(rawUpdated),
+  };
+}
+
+/**
+ * Checks whether the signed-in user has an active record in `/admins/{uid}`.
+ * Rules guarantee users can only read their own allowlist doc and never write to it.
+ */
+export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'admins', uid));
+    if (!snap.exists()) return false;
+    return snap.data()?.active === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reads published official notifications from Firestore `/jobs`.
+ * Safely returns an empty array if the collection is empty or unavailable.
  */
 export async function fetchPublishedJobs(): Promise<JobNotification[]> {
   try {
     const q = query(
       collection(db, 'jobs'),
       where('isPublished', '==', true),
-      limit(50)
+      limit(100)
     );
     const snap = await getDocs(q);
     const list: JobNotification[] = [];
     snap.forEach((docSnap) => {
-      const data = docSnap.data() as Partial<JobNotification>;
-      if (data.title && data.organization && data.recruitmentCategory) {
-        list.push({
-          ...(data as JobNotification),
-          id: docSnap.id,
-        });
-      }
+      const parsed = parseJobRecord(docSnap.id, docSnap.data());
+      if (parsed) list.push(parsed);
     });
     return list;
   } catch {
     return [];
+  }
+}
+
+/**
+ * Admin-only query listing all recruitment records (published and unpublished).
+ * Must only be called when `isAdmin === true`; Firestore Rules enforce this server-side.
+ */
+export async function fetchAllJobsForAdmin(): Promise<JobNotification[]> {
+  const path = 'jobs';
+  try {
+    const q = query(collection(db, 'jobs'), limit(200));
+    const snap = await getDocs(q);
+    const list: JobNotification[] = [];
+    snap.forEach((docSnap) => {
+      const parsed = parseJobRecord(docSnap.id, docSnap.data());
+      if (parsed) list.push(parsed);
+    });
+    return list;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createAdminJob(
+  job: JobNotification,
+  actor: { uid: string; email: string },
+  actionNote = 'Created notification record'
+): Promise<JobNotification> {
+  const safeId = job.id.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 100);
+  const path = `jobs/${safeId}`;
+  const isVerified = job.verificationStatus === 'Verified Official Notification';
+  const entry = buildHistoryEntry(
+    job.verificationStatus,
+    isVerified ? 'verified' : 'created',
+    actionNote,
+    actor
+  );
+  const withHistory: JobNotification = {
+    ...job,
+    id: safeId,
+    verificationHistory: appendVerificationHistory([], entry),
+  };
+  const payload = sanitizeJobForFirestore(withHistory, actor);
+  try {
+    await setDoc(doc(db, 'jobs', safeId), {
+      ...payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return parseJobRecord(safeId, payload) ?? withHistory;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateAdminJob(
+  job: JobNotification,
+  existing: JobNotification,
+  actor: { uid: string; email: string },
+  action: JobVerificationHistoryEntry['action'] = 'updated',
+  actionNote = 'Updated notification details'
+): Promise<JobNotification> {
+  const safeId = existing.id;
+  const path = `jobs/${safeId}`;
+  const entry = buildHistoryEntry(job.verificationStatus, action, actionNote, actor);
+  const withHistory: JobNotification = {
+    ...job,
+    id: safeId,
+    verificationHistory: appendVerificationHistory(existing.verificationHistory, entry),
+  };
+  const payload = sanitizeJobForFirestore(withHistory, actor, existing);
+  try {
+    const ref = doc(db, 'jobs', safeId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      throw new Error('Job record does not exist in Firestore.');
+    }
+    const existingData = snap.data();
+    const rawCreatedAt = existingData.createdAt;
+    const hasValidCreatedAt =
+      rawCreatedAt !== null &&
+      typeof rawCreatedAt === 'object' &&
+      typeof (rawCreatedAt as { toDate?: unknown }).toDate === 'function';
+
+    const updatePayload: Record<string, unknown> = {
+      ...payload,
+      updatedAt: serverTimestamp(),
+    };
+    if (!hasValidCreatedAt) {
+      updatePayload.createdAt = serverTimestamp();
+    }
+    await updateDoc(ref, updatePayload);
+    return parseJobRecord(safeId, payload) ?? withHistory;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAdminJob(jobId: string): Promise<void> {
+  const path = `jobs/${jobId}`;
+  try {
+    await deleteDoc(doc(db, 'jobs', jobId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

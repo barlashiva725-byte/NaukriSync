@@ -21,6 +21,7 @@ import type {
 } from '../types';
 import { computeExactAge, formatIndianDate, getTodayIST } from '../utils/eligibility';
 import { computeProfileCompletion } from '../utils/validation';
+import { isVerifiedActiveJob } from '../utils/jobValidation';
 
 type MatchFilter =
   | 'all'
@@ -165,6 +166,29 @@ export function DashboardView({
       .sort((a, b) => (resultsMap[a.id]?.daysLeft ?? 999) - (resultsMap[b.id]?.daysLeft ?? 999))
       .slice(0, 3);
   }, [jobs, resultsMap, trackedMap]);
+
+  const verifiedHighlights = useMemo(() => {
+    return jobs
+      .filter((job) => isVerifiedActiveJob(job))
+      .sort((a, b) => (b.publicationDate || '').localeCompare(a.publicationDate || ''))
+      .slice(0, 3);
+  }, [jobs]);
+
+  const recentlyPublished = useMemo(() => {
+    return jobs
+      .filter((job) => {
+        const res = resultsMap[job.id];
+        return (
+          res &&
+          !res.isClosed &&
+          job.verificationStatus !== 'Expired' &&
+          job.verificationStatus !== 'Cancelled' &&
+          Boolean(job.publicationDate)
+        );
+      })
+      .sort((a, b) => (b.publicationDate || '').localeCompare(a.publicationDate || ''))
+      .slice(0, 3);
+  }, [jobs, resultsMap]);
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -371,6 +395,55 @@ export function DashboardView({
         </button>
       </div>
 
+      {/* Verified Official Notifications Strip (when genuinely verified live records exist) */}
+      {verifiedHighlights.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-display text-lg font-semibold text-slate-900">
+              Verified official notifications
+            </h2>
+            <button
+              type="button"
+              onClick={() => setVerificationFilter('verified')}
+              className="text-xs font-semibold text-emerald-700 hover:underline"
+            >
+              View all verified ({stats.verifiedCount})
+            </button>
+          </div>
+          <div className="grid md:grid-cols-3 gap-4">
+            {verifiedHighlights.map((job) => {
+              const res = resultsMap[job.id];
+              return (
+                <button
+                  key={job.id}
+                  type="button"
+                  onClick={() => onSelectJob(job.id)}
+                  className="bg-white border border-emerald-200 rounded-xl p-5 text-left hover:border-emerald-300 transition-colors flex flex-col justify-between gap-3"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-emerald-700 font-medium truncate">
+                        Verified · {job.shortOrg}
+                      </span>
+                      <span className="font-mono text-slate-600 tabular-nums shrink-0">
+                        {res ? `${res.daysLeft}d left` : 'Open'}
+                      </span>
+                    </div>
+                    <h3 className="text-sm font-semibold text-slate-900 mt-1.5 leading-snug">
+                      {job.title}
+                    </h3>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-slate-600 pt-3 border-t border-slate-100 tabular-nums">
+                    <span>{formatVacancies(job.vacancies)}</span>
+                    <span>{res?.status === 'eligible' ? 'Eligible' : res?.status === 'manual_verification' ? 'Manual verify' : 'Check details'}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Urgent Deadlines Strip */}
       {urgentJobs.length > 0 && (
         <section className="space-y-3">
@@ -403,6 +476,44 @@ export function DashboardView({
                   <div className="flex items-center justify-between text-xs text-slate-600 pt-3 border-t border-slate-100 tabular-nums">
                     <span>{formatVacancies(job.vacancies)}</span>
                     <span>{formatFee(res.applicableFee)}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Recently Published (IST) */}
+      {recentlyPublished.length > 0 && verifiedHighlights.length === 0 && (
+        <section className="space-y-3">
+          <h2 className="font-display text-lg font-semibold text-slate-900">
+            Recently listed reference notices
+          </h2>
+          <div className="grid md:grid-cols-3 gap-4">
+            {recentlyPublished.map((job) => {
+              const res = resultsMap[job.id];
+              return (
+                <button
+                  key={job.id}
+                  type="button"
+                  onClick={() => onSelectJob(job.id)}
+                  className="bg-white border border-slate-200 rounded-xl p-5 text-left hover:border-slate-300 transition-colors flex flex-col justify-between gap-2.5"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                      <span className="truncate">{job.shortOrg}</span>
+                      <span className="text-amber-700 shrink-0">
+                        {shortVerificationLabel(job.verificationStatus)}
+                      </span>
+                    </div>
+                    <h3 className="text-sm font-semibold text-slate-900 mt-1 leading-snug">
+                      {job.title}
+                    </h3>
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-slate-500 pt-2.5 border-t border-slate-100 tabular-nums">
+                    <span>{job.publicationDate ? formatIndianDate(job.publicationDate) : '—'}</span>
+                    <span>{res?.status === 'eligible' ? 'Match' : res?.status === 'manual_verification' ? 'Manual verify' : 'Not eligible'}</span>
                   </div>
                 </button>
               );

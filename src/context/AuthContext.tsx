@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useState,
@@ -17,11 +18,13 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, googleProvider, testConnection } from '../lib/firebase';
-import { ensureUserProfile } from '../lib/firestoreService';
+import { checkIsAdminAllowlisted, ensureUserProfile } from '../lib/firestoreService';
 
 interface AuthContextValue {
   user: User | null;
   emailVerified: boolean;
+  isAdmin: boolean;
+  adminChecked: boolean;
   authReady: boolean;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (
@@ -33,25 +36,84 @@ interface AuthContextValue {
   resetPassword: (email: string) => Promise<void>;
   resendVerificationEmail: () => Promise<void>;
   refreshUser: () => Promise<boolean>;
+  refreshAdminStatus: () => Promise<boolean>;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+async function resolveServerVerifiedAdmin(firebaseUser: User | null): Promise<boolean> {
+  if (!firebaseUser) return false;
+  try {
+    const tokenResult = await firebaseUser.getIdTokenResult();
+    if (tokenResult.claims?.admin === true) {
+      return true;
+    }
+    if (!firebaseUser.emailVerified) {
+      return false;
+    }
+    return await checkIsAdminAllowlisted(firebaseUser.uid);
+  } catch {
+    return false;
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [emailVerified, setEmailVerified] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminChecked, setAdminChecked] = useState(false);
   const [authReady, setAuthReady] = useState(false);
 
   useEffect(() => {
     void testConnection();
 
+    let active = true;
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setEmailVerified(Boolean(firebaseUser?.emailVerified));
       setAuthReady(true);
+
+      if (!firebaseUser) {
+        setIsAdmin(false);
+        setAdminChecked(true);
+        return;
+      }
+
+      setAdminChecked(false);
+      void resolveServerVerifiedAdmin(firebaseUser).then((verifiedAdmin) => {
+        if (active && auth.currentUser?.uid === firebaseUser.uid) {
+          setIsAdmin(verifiedAdmin);
+          setAdminChecked(true);
+        }
+      });
     });
-    return unsubscribe;
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const refreshAdminStatus = useCallback(async (): Promise<boolean> => {
+    const current = auth.currentUser;
+    if (!current) {
+      setIsAdmin(false);
+      setAdminChecked(true);
+      return false;
+    }
+    try {
+      await current.reload();
+      await current.getIdToken(true);
+      setEmailVerified(Boolean(current.emailVerified));
+      setUser(current);
+    } catch {
+      // Continue with current session token if reload temporarily fails
+    }
+    const nextAdmin = await resolveServerVerifiedAdmin(auth.currentUser);
+    setIsAdmin(nextAdmin);
+    setAdminChecked(true);
+    return nextAdmin;
   }, []);
 
   const signInWithEmail = async (email: string, password: string) => {
@@ -108,6 +170,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setEmailVerified(verified);
     setUser(auth.currentUser);
+    const nextAdmin = await resolveServerVerifiedAdmin(auth.currentUser);
+    setIsAdmin(nextAdmin);
+    setAdminChecked(true);
     return verified;
   };
 
@@ -120,6 +185,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         user,
         emailVerified,
+        isAdmin,
+        adminChecked,
         authReady,
         signInWithEmail,
         registerWithEmail,
@@ -127,6 +194,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         resetPassword,
         resendVerificationEmail,
         refreshUser,
+        refreshAdminStatus,
         signOut,
       }}
     >

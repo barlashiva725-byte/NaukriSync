@@ -8,6 +8,7 @@ import {
   Mail,
   Menu,
   RefreshCw,
+  Shield,
   User,
   X,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ const NAV_ITEMS: { id: ActiveRoute; label: string; icon: typeof LayoutDashboard 
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'sources', label: 'Source Directory', icon: Globe },
   { id: 'profile', label: 'Profile', icon: User },
+  { id: 'admin', label: 'Admin Console', icon: Shield },
 ];
 
 interface AppShellProps {
@@ -29,6 +31,7 @@ interface AppShellProps {
   userName: string;
   userEmail: string;
   emailVerified: boolean;
+  isAdmin?: boolean;
   unreadCount: number;
   profileCompletion: number;
   onResendVerification: () => Promise<void>;
@@ -43,6 +46,7 @@ export function AppShell({
   userName,
   userEmail,
   emailVerified,
+  isAdmin = false,
   unreadCount,
   profileCompletion,
   onResendVerification,
@@ -77,7 +81,9 @@ export function AppShell({
   };
 
   const routeLabel =
-    NAV_ITEMS.find((item) => item.id === activeRoute)?.label ?? 'Dashboard';
+    activeRoute === 'job-detail'
+      ? 'Notification Details'
+      : NAV_ITEMS.find((item) => item.id === activeRoute)?.label ?? 'Dashboard';
 
   const handleNav = (route: ActiveRoute) => {
     onNavigate(route);
@@ -126,6 +132,9 @@ export function AppShell({
                   <span className="font-mono text-xs tabular-nums text-slate-500">
                     {profileCompletion}%
                   </span>
+                )}
+                {item.id === 'admin' && isAdmin && (
+                  <span className="w-2 h-2 rounded-full bg-emerald-600 shrink-0" aria-label="Verified admin" />
                 )}
               </button>
             );

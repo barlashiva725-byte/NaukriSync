@@ -152,9 +152,20 @@ export interface StudentProfile {
   updatedAt: string;
 }
 
+export interface JobVerificationHistoryEntry {
+  status: DataVerificationStatus;
+  action: 'created' | 'updated' | 'verified' | 'published' | 'unpublished' | 'expired' | 'cancelled' | 'flagged_pending';
+  note: string;
+  byUid: string;
+  byEmail: string;
+  at: string; // ISO timestamp
+}
+
 export interface JobNotification {
   id: string;
   title: string;
+  department?: string;
+  postName?: string;
   organization: string;
   shortOrg: string;
   recruitmentCategory: RecruitmentCategory;
@@ -214,6 +225,14 @@ export interface JobNotification {
   lastVerifiedDate: string; // YYYY-MM-DD
   verificationStatus: DataVerificationStatus;
   recruitmentStatus: 'Active' | 'Upcoming' | 'Closed' | 'Cancelled';
+  isPublished?: boolean;
+  verificationNotes?: string;
+  verifiedByUid?: string;
+  verifiedByEmail?: string;
+  verificationHistory?: JobVerificationHistoryEntry[];
+  createdByUid?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface CriterionCheck {
@@ -289,7 +308,14 @@ export interface OfficialRecruitmentSource {
   coverageNotes: string;
 }
 
-export type ActiveRoute = 'dashboard' | 'tracker' | 'notifications' | 'sources' | 'profile';
+export type ActiveRoute =
+  | 'dashboard'
+  | 'tracker'
+  | 'notifications'
+  | 'sources'
+  | 'profile'
+  | 'job-detail'
+  | 'admin';
 
 export type ProfileTab =
   | 'overview'
