@@ -52,24 +52,75 @@ export const SCANNER_CONFIG = {
 } as const;
 
 /**
- * Exact hostname allowlist derived from verified entries in `OFFICIAL_SOURCES`,
- * plus standard Indian government top-level domains (`gov.in`, `nic.in`).
+ * Official RSS 2.0 feed URLs verified HTTP 200 XML in the 2026-12-22 read-only audit.
+ * Do NOT add unverified or third-party feed URLs here.
  */
-export const ALLOWLISTED_OFFICIAL_HOSTNAMES: ReadonlySet<string> = new Set(
-  OFFICIAL_SOURCES.flatMap((src) => {
-    const hosts: string[] = [];
-    for (const rawUrl of [src.officialWebsite, src.officialRecruitmentPage]) {
+export const VERIFIED_DEFAULT_FEED_URLS: Readonly<Record<string, string>> = {
+  'src-upsc': 'https://www.upsc.gov.in/rss-feed/',
+  'src-rbi': 'https://rbi.org.in/notifications_rss.xml',
+};
+
+/**
+ * Explicitly approved additional EXACT hostnames per source ID.
+ * No wildcard subdomains and no arbitrary `.gov.in` / `.nic.in` suffixes are allowed.
+ */
+export const SOURCE_APPROVED_EXTRA_HOSTNAMES: Readonly<Record<string, readonly string[]>> = {
+  // India Post GDS official PDF host discovered in 2026-12-22 audit
+  'src-indiapost': ['indiapostgdsonline.cept.gov.in'],
+  // Official SBI legacy redirect hostname (canonical URL is sbi.bank.in)
+  'src-sbi': ['sbi.co.in'],
+  // Official RBI apex host serving notifications_rss.xml (opportunities.rbi.org.in is in officialSources.ts)
+  'src-rbi': ['rbi.org.in'],
+  // Official KVS redirect target (officialSources.ts still lists kvsangathan.nic.in)
+  'src-kvs': ['kvs.gov.in'],
+  // Official apex aliases for IBPS and DRDO
+  'src-ibps': ['ibps.in'],
+  'src-drdo': ['drdo.gov.in'],
+};
+
+function buildSourceApprovedHostnamesMap(): ReadonlyMap<string, ReadonlySet<string>> {
+  const map = new Map<string, ReadonlySet<string>>();
+  for (const src of OFFICIAL_SOURCES) {
+    const hosts = new Set<string>();
+    for (const rawUrl of [
+      src.officialWebsite,
+      src.officialRecruitmentPage,
+      VERIFIED_DEFAULT_FEED_URLS[src.sourceId],
+    ]) {
+      if (!rawUrl) continue;
       try {
-        hosts.push(new URL(rawUrl).hostname.toLowerCase());
+        hosts.add(new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, ''));
       } catch {
         // Ignore malformed source URL
       }
     }
-    return hosts;
-  })
+    for (const extra of SOURCE_APPROVED_EXTRA_HOSTNAMES[src.sourceId] ?? []) {
+      const norm = extra.trim().toLowerCase().replace(/\.$/, '');
+      if (norm) hosts.add(norm);
+    }
+    map.set(src.sourceId, hosts);
+  }
+  return map;
+}
+
+export const SOURCE_APPROVED_HOSTNAMES: ReadonlyMap<string, ReadonlySet<string>> =
+  buildSourceApprovedHostnamesMap();
+
+/**
+ * Exact union of all explicitly approved official hostnames across the 36 curated
+ * sources (zero wildcard subdomains, zero suffix matching).
+ */
+export const ALLOWLISTED_OFFICIAL_HOSTNAMES: ReadonlySet<string> = new Set(
+  Array.from(SOURCE_APPROVED_HOSTNAMES.values()).flatMap((set) => Array.from(set))
 );
 
-export const PERMITTED_GOV_SUFFIXES = ['.gov.in', '.nic.in'] as const;
+/**
+ * Returns the exact set of approved hostnames registered for a specific source ID.
+ * Unknown/unregistered source IDs return an empty set (fail closed).
+ */
+export function getApprovedHostnamesForSource(sourceId: string): ReadonlySet<string> {
+  return SOURCE_APPROVED_HOSTNAMES.get(sourceId) ?? new Set<string>();
+}
 
 export type CollectionMethod =
   | 'Official API'
@@ -100,6 +151,11 @@ export interface ScanRunRecord {
   duplicatesSkipped: number;
   verifiedCount?: number;
   pendingCount?: number;
+  adapterId?: string;
+  layoutDrift?: boolean;
+  healthIssue?: string;
+  warnings?: string[];
+  detailPagesFetched?: number;
   errorMessage?: string;
 }
 

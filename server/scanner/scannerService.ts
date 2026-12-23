@@ -33,12 +33,17 @@ import {
   parseRobotsTxt,
   type RobotsRules,
 } from './compliance';
-import { extractStructuredNotice, extractWithGeminiIfConfigured } from './extractor';
-import { parseOfficialHtmlNotices, parseOfficialJsonFeed, parseRssOrAtomFeed } from './feedParser';
+import {
+  createConcurrencyLimiter,
+  extractStructuredNotice,
+  extractWithGeminiIfConfigured,
+} from './extractor';
+import { resolveSourceAdapter, type AdapterExecutionContext } from './adapters';
 import { generateDailyUserAlerts, type AlertGenerationStats } from './matchingService';
 import { fetchAndExtractOfficialPdf } from './pdfExtractor';
 import {
   SCANNER_CONFIG,
+  getApprovedHostnamesForSource,
   type DailyUserAlert,
   type ExtractedNoticeCandidate,
   type JobChangeEvent,
@@ -77,12 +82,23 @@ export function detectCorrigendum(title: string): boolean {
 
 const MAX_REDIRECTS = 3;
 
-export async function fetchWithRetry(
+export interface FetchWithRetryOptions {
+  maxResponseBytes?: number;
+  baseBackoffMs?: number;
+  /** Optional strict per-source exact hostname allowlist. */
+  allowedHostnames?: ReadonlySet<string>;
+  /** Optional compliance hook (robots.txt + per-destination-host rate limit) invoked before each request and redirect hop. */
+  beforeRequest?: (url: string) => Promise<{ allowed: boolean; reason?: string }>;
+}
+
+async function fetchAndReadWithTimeout<T>(
   url: string,
-  fetchFn: typeof fetch = fetch,
-  options?: { maxResponseBytes?: number; baseBackoffMs?: number }
-): Promise<Response> {
-  if (!isAllowedOfficialUrl(url)) {
+  fetchFn: typeof fetch,
+  readBody: (response: Response) => Promise<T>,
+  options?: FetchWithRetryOptions
+): Promise<{ response: Response; body: T }> {
+  const allowedHosts = options?.allowedHostnames;
+  if (!isAllowedOfficialUrl(url, allowedHosts)) {
     throw new Error(`Blocked non-official or unsafe URL: ${url}`);
   }
 
@@ -92,14 +108,21 @@ export async function fetchWithRetry(
 
   for (let attempt = 0; attempt <= SCANNER_CONFIG.http.maxRetries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SCANNER_CONFIG.http.timeoutMs);
+    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${SCANNER_CONFIG.http.timeoutMs}ms`)), SCANNER_CONFIG.http.timeoutMs);
     try {
       let currentUrl = url;
       let response: Response | null = null;
+      let redirectedTooMany = false;
 
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-        if (!isAllowedOfficialUrl(currentUrl)) {
+        if (!isAllowedOfficialUrl(currentUrl, allowedHosts)) {
           throw new Error(`Blocked unsafe redirect target: ${currentUrl}`);
+        }
+        if (options?.beforeRequest) {
+          const prep = await options.beforeRequest(currentUrl);
+          if (!prep.allowed) {
+            throw new Error(`Blocked by policy: ${prep.reason || currentUrl}`);
+          }
         }
         const contactEmail = process.env.SCANNER_CONTACT_EMAIL?.trim();
         const userAgent = contactEmail
@@ -115,21 +138,29 @@ export async function fetchWithRetry(
         });
 
         // Re-validate final URL even if a mock fetch followed redirects internally
-        if (response.url && !isAllowedOfficialUrl(response.url)) {
+        if (response.url && !isAllowedOfficialUrl(response.url, allowedHosts)) {
           throw new Error(`Blocked unsafe resolved response URL: ${response.url}`);
         }
 
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location');
           if (!location) break;
+          if (hop === MAX_REDIRECTS) {
+            redirectedTooMany = true;
+            break;
+          }
           const nextUrl = new URL(location, currentUrl).toString();
-          if (!isAllowedOfficialUrl(nextUrl)) {
+          if (!isAllowedOfficialUrl(nextUrl, allowedHosts)) {
             throw new Error(`Blocked redirect to non-official domain: ${nextUrl}`);
           }
           currentUrl = nextUrl;
           continue;
         }
         break;
+      }
+
+      if (redirectedTooMany) {
+        throw new Error(`Blocked redirect loop (non-retryable): too many redirects (>${MAX_REDIRECTS}) for ${url}`);
       }
 
       if (!response) {
@@ -145,7 +176,9 @@ export async function fetchWithRetry(
       }
 
       if (response.ok || response.status === 401 || response.status === 403 || response.status === 404) {
-        return response;
+        // Read response body while the AbortController timer is STILL active!
+        const body = await readBody(response);
+        return { response, body };
       }
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
         throw new Error(`HTTP ${response.status} (non-retryable) for ${url}`);
@@ -172,12 +205,36 @@ export async function fetchWithRetry(
   throw lastError instanceof Error ? lastError : new Error('Portal fetch failed after retries.');
 }
 
+export async function fetchWithRetry(
+  url: string,
+  fetchFn: typeof fetch = fetch,
+  options?: FetchWithRetryOptions
+): Promise<Response> {
+  const { response } = await fetchAndReadWithTimeout(url, fetchFn, async (res) => res, options);
+  return response;
+}
+
 async function readResponseTextCapped(response: Response, maxBytes: number): Promise<string> {
   const text = await response.text();
   if (Buffer.byteLength(text, 'utf8') > maxBytes) {
     throw new Error(`Response body exceeded ${maxBytes} bytes.`);
   }
   return text;
+}
+
+function mergeVerificationNotes(existingNote: string, incomingNote: string, maxLen = 1000): string {
+  const incoming = incomingNote.trim();
+  const existing = existingNote.trim();
+  if (!incoming) return existing.slice(-maxLen);
+  if (!existing) return incoming.slice(0, maxLen);
+  const sep = ' | ';
+  const combined = `${existing}${sep}${incoming}`;
+  if (combined.length <= maxLen) return combined;
+  // Always preserve the NEWEST corrigendum note!
+  if (incoming.length >= maxLen) return incoming.slice(0, maxLen);
+  const keepExistingLen = Math.max(0, maxLen - incoming.length - sep.length - 1);
+  if (keepExistingLen <= 0) return incoming.slice(0, maxLen);
+  return `…${existing.slice(-keepExistingLen)}${sep}${incoming}`;
 }
 
 /**
@@ -290,8 +347,10 @@ export class InMemoryScannerRepository implements ScannerRepository {
     return this.users;
   }
 
-  async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
-    let added = 0;
+  async saveUserAlertsWithCreated(
+    alerts: DailyUserAlert[]
+  ): Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }> {
+    const createdAlerts: DailyUserAlert[] = [];
     const usersById = new Map(this.users.map((u) => [u.uid, u]));
     for (const alert of alerts) {
       if (this.savedAlerts.has(alert.id)) continue;
@@ -301,9 +360,14 @@ export class InMemoryScannerRepository implements ScannerRepository {
         if (!user.existingAlertIds) user.existingAlertIds = new Set();
         user.existingAlertIds.add(alert.id);
       }
-      added++;
+      createdAlerts.push(alert);
     }
-    return added;
+    return { savedCount: createdAlerts.length, createdAlerts };
+  }
+
+  async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
+    const { savedCount } = await this.saveUserAlertsWithCreated(alerts);
+    return savedCount;
   }
 }
 
@@ -400,7 +464,7 @@ function materializeJobRecord(
             : decision.verificationStatus === 'Expired'
             ? 'expired'
             : 'flagged_pending',
-        note: (decision.reasons[0] || 'Processed by automated official notice pipeline.').slice(0, 500),
+        note: (decision.reasons[0] || 'Processed by automated official notice pipeline.').slice(0, 300),
         byUid: 'system-automated-scanner',
         byEmail: 'automated-scanner@system',
         at: now.toISOString(),
@@ -426,6 +490,9 @@ export interface PipelineOptions {
   minDelayBetweenSameDomainMs?: number;
   baseBackoffMs?: number;
   now?: Date;
+  maxDetailPagesPerRun?: number;
+  geminiMaxConcurrent?: number;
+  onAlertsSaved?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
 }
 
 export interface PipelineSummary {
@@ -445,24 +512,61 @@ export interface PipelineSummary {
   pdfStats: PdfPipelineStats;
 }
 
+interface RobotsCheckResult {
+  state: 'rules' | 'missing' | 'unavailable';
+  rules: RobotsRules | null;
+  reason?: string;
+}
+
 async function fetchRobotsForOrigin(
   targetUrl: string,
   fetchFn: typeof fetch,
+  allowedHostnames: ReadonlySet<string>,
   baseBackoffMs?: number
-): Promise<RobotsRules | null> {
+): Promise<RobotsCheckResult> {
   try {
     const parsed = new URL(targetUrl);
     const robotsUrl = `${parsed.protocol}//${parsed.host}/robots.txt`;
-    if (!isAllowedOfficialUrl(robotsUrl)) return null;
-    const res = await fetchWithRetry(robotsUrl, fetchFn, {
-      maxResponseBytes: 256 * 1024,
-      baseBackoffMs,
-    });
-    if (!res.ok) return null;
-    const text = await readResponseTextCapped(res, 256 * 1024);
-    return parseRobotsTxt(text);
-  } catch {
-    return null;
+    if (!isAllowedOfficialUrl(robotsUrl, allowedHostnames)) {
+      return {
+        state: 'unavailable',
+        rules: null,
+        reason: `robots.txt host not approved for source: ${robotsUrl}`,
+      };
+    }
+    const { response, body } = await fetchAndReadWithTimeout(
+      robotsUrl,
+      fetchFn,
+      (res) => readResponseTextCapped(res, 256 * 1024),
+      {
+        maxResponseBytes: 256 * 1024,
+        baseBackoffMs,
+        allowedHostnames,
+      }
+    );
+    // Explicitly no robots.txt published
+    if (response.status === 404 || response.status === 410) {
+      return { state: 'missing', rules: null };
+    }
+    // Fail closed on 401/403 or any non-2xx status
+    if (!response.ok) {
+      return {
+        state: 'unavailable',
+        rules: null,
+        reason: `robots.txt check returned HTTP ${response.status} for ${parsed.hostname}; refusing to crawl until retry succeeds.`,
+      };
+    }
+    return {
+      state: 'rules',
+      rules: parseRobotsTxt(body),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'unknown error';
+    return {
+      state: 'unavailable',
+      rules: null,
+      reason: `robots.txt unavailable for ${targetUrl} (${msg.slice(0, 140)}); refusing to crawl until retry succeeds.`,
+    };
   }
 }
 
@@ -479,11 +583,92 @@ export async function runDiscoveryPipeline(
   const today = getTodayIST(now);
   const startedAt = now.toISOString();
   const fetchFn = options.fetchFn ?? fetch;
+  const enablePdfExtraction = options.enablePdfExtraction ?? true;
   const respectRobots = options.respectRobotsTxt ?? SCANNER_CONFIG.compliance.respectRobotsTxt;
   const rateLimiter = new DomainRateLimiter(
     options.minDelayBetweenSameDomainMs ?? SCANNER_CONFIG.http.minDelayBetweenSameDomainMs
   );
-  const robotsCache = new Map<string, RobotsRules | null>();
+  const robotsCache = new Map<string, RobotsCheckResult>();
+  const geminiLimiter = createConcurrencyLimiter(options.geminiMaxConcurrent ?? 2);
+  const maxDetailPagesPerRun = options.maxDetailPagesPerRun ?? 8;
+
+  const createAdapterContext = (allowedHostnames: ReadonlySet<string>): AdapterExecutionContext => {
+    const checkRobotsAndRateLimit = async (
+      url: string,
+      applyDelay = true
+    ): Promise<{ allowed: boolean; reason?: string; crawlDelayMs: number | null }> => {
+      if (!isAllowedOfficialUrl(url, allowedHostnames)) {
+        return {
+          allowed: false,
+          reason: `URL rejected by exact per-source domain allowlist: ${url}`,
+          crawlDelayMs: null,
+        };
+      }
+      let crawlDelayMs: number | null = null;
+      if (respectRobots) {
+        const parsed = new URL(url);
+        const hostKey = parsed.hostname.toLowerCase();
+        if (!robotsCache.has(hostKey)) {
+          robotsCache.set(
+            hostKey,
+            await fetchRobotsForOrigin(url, fetchFn, allowedHostnames, options.baseBackoffMs)
+          );
+        }
+        const robotsResult = robotsCache.get(hostKey)!;
+        if (robotsResult.state === 'unavailable') {
+          return {
+            allowed: false,
+            reason: robotsResult.reason || `robots.txt unavailable for ${hostKey}; refusing to crawl.`,
+            crawlDelayMs: null,
+          };
+        }
+        if (robotsResult.state === 'rules' && robotsResult.rules) {
+          crawlDelayMs = robotsResult.rules.crawlDelayMs;
+          const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+          if (!isPathAllowedByRobots(pathAndQuery, robotsResult.rules)) {
+            return {
+              allowed: false,
+              reason: `Blocked by robots.txt rule for ${pathAndQuery}`,
+              crawlDelayMs,
+            };
+          }
+        }
+      }
+      if (applyDelay) {
+        await rateLimiter.waitForDomain(url, crawlDelayMs);
+      }
+      return { allowed: true, crawlDelayMs };
+    };
+
+    return {
+      allowedHostnames,
+      maxDetailPagesPerRun,
+      maxNoticesPerSource: SCANNER_CONFIG.http.maxNoticesPerSource,
+      prepareRequest: (url: string) => checkRobotsAndRateLimit(url, false),
+      fetchText: async (url: string, fetchOpts?: { maxResponseBytes?: number }) => {
+        const maxBytes = fetchOpts?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
+        const { response, body } = await fetchAndReadWithTimeout(
+          url,
+          fetchFn,
+          (res) => readResponseTextCapped(res, maxBytes),
+          {
+            maxResponseBytes: maxBytes,
+            baseBackoffMs: options.baseBackoffMs,
+            allowedHostnames,
+            // Enforces robots.txt & per-destination-host rate limit on EVERY hop and retry attempt
+            beforeRequest: (hopUrl) => checkRobotsAndRateLimit(hopUrl, true),
+          }
+        );
+        return {
+          status: response.status,
+          url: response.url || url,
+          contentType: response.headers.get('content-type') || '',
+          body,
+          blockedReason: detectAccessChallenge(body, response.status),
+        };
+      },
+    };
+  };
 
   const existingJobs = await repository.listExistingJobs();
   const jobsById = new Map(existingJobs.map((j) => [j.id, j]));
@@ -507,6 +692,7 @@ export async function runDiscoveryPipeline(
   for (const source of sources) {
     const runStartedAt = new Date().toISOString();
     const runId = `scan-${source.sourceId}-${Date.now().toString(36)}`;
+    let resolvedAdapterId: string | undefined;
 
     if (!source.active || source.collectionMethod === 'Manual PDF Review') {
       const run: ScanRunRecord = {
@@ -528,8 +714,9 @@ export async function runDiscoveryPipeline(
       continue;
     }
 
+    const allowedHosts = getApprovedHostnamesForSource(source.sourceId);
     const targetUrl = source.feedUrl || source.officialRecruitmentPage;
-    if (!isAllowedOfficialUrl(targetUrl)) {
+    if (!isAllowedOfficialUrl(targetUrl, allowedHosts)) {
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
@@ -540,7 +727,7 @@ export async function runDiscoveryPipeline(
         newNoticesFound: 0,
         corrigendaDetected: 0,
         duplicatesSkipped: 0,
-        errorMessage: `Source URL rejected by official domain allowlist: ${targetUrl}`,
+        errorMessage: `Source URL rejected by exact per-source domain allowlist: ${targetUrl}`,
       };
       await repository.recordScanRun(run);
       runs.push(run);
@@ -548,52 +735,38 @@ export async function runDiscoveryPipeline(
     }
 
     try {
-      const parsedTarget = new URL(targetUrl);
-      let crawlDelayMs: number | null = null;
-      if (respectRobots) {
-        if (!robotsCache.has(parsedTarget.host)) {
-          robotsCache.set(
-            parsedTarget.host,
-            await fetchRobotsForOrigin(targetUrl, fetchFn, options.baseBackoffMs)
-          );
-        }
-        const rules = robotsCache.get(parsedTarget.host);
-        if (rules) {
-          crawlDelayMs = rules.crawlDelayMs;
-          const pathAndQuery = `${parsedTarget.pathname}${parsedTarget.search}`;
-          if (!isPathAllowedByRobots(pathAndQuery, rules)) {
-            const run: ScanRunRecord = {
-              runId,
-              sourceId: source.sourceId,
-              startedAt: runStartedAt,
-              completedAt: new Date().toISOString(),
-              status: 'skipped_policy',
-              noticesChecked: 0,
-              newNoticesFound: 0,
-              corrigendaDetected: 0,
-              duplicatesSkipped: 0,
-              errorMessage: `Blocked by robots.txt rule for ${pathAndQuery}`,
-            };
-            await repository.recordScanRun(run);
-            runs.push(run);
-            continue;
-          }
-        }
+      const adapter = resolveSourceAdapter(source);
+      resolvedAdapterId = adapter.adapterId;
+      const adapterCtx = createAdapterContext(allowedHosts);
+      const discovery = await adapter.discover(source, adapterCtx);
+
+      if (discovery.policySkippedReason) {
+        const run: ScanRunRecord = {
+          runId,
+          sourceId: source.sourceId,
+          adapterId: discovery.adapterId,
+          startedAt: runStartedAt,
+          completedAt: new Date().toISOString(),
+          status: 'skipped_policy',
+          noticesChecked: 0,
+          newNoticesFound: 0,
+          corrigendaDetected: 0,
+          duplicatesSkipped: 0,
+          detailPagesFetched: discovery.detailPagesFetched,
+          warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
+          errorMessage: discovery.policySkippedReason,
+        };
+        await repository.recordScanRun(run);
+        runs.push(run);
+        continue;
       }
 
-      await rateLimiter.waitForDomain(targetUrl, crawlDelayMs);
-
-      const response = await fetchWithRetry(targetUrl, fetchFn, {
-        baseBackoffMs: options.baseBackoffMs,
-      });
-      const bodyText = await readResponseTextCapped(response, SCANNER_CONFIG.http.maxResponseBytes);
-
-      const challenge = detectAccessChallenge(bodyText, response.status);
-      if (challenge) {
+      if (discovery.blockedReason) {
         blockedSources.push(source.sourceId);
         const run: ScanRunRecord = {
           runId,
           sourceId: source.sourceId,
+          adapterId: discovery.adapterId,
           startedAt: runStartedAt,
           completedAt: new Date().toISOString(),
           status: 'blocked_access',
@@ -601,42 +774,39 @@ export async function runDiscoveryPipeline(
           newNoticesFound: 0,
           corrigendaDetected: 0,
           duplicatesSkipped: 0,
-          errorMessage: `Stopped cleanly due to ${challenge} (no bypass attempted).`,
+          detailPagesFetched: discovery.detailPagesFetched,
+          warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
+          errorMessage: `Stopped cleanly due to ${discovery.blockedReason} (no bypass attempted).`,
         };
         await repository.recordScanRun(run);
         runs.push(run);
         continue;
       }
 
-      let rawItems: RawFeedItem[] = [];
-      if (source.collectionMethod === 'RSS Feed') {
-        rawItems = parseRssOrAtomFeed(bodyText, source.sourceId, targetUrl);
-      } else if (source.collectionMethod === 'Official API') {
-        const parsedJson = JSON.parse(bodyText) as unknown;
-        rawItems = parseOfficialJsonFeed(parsedJson, source.sourceId, targetUrl);
-      } else {
-        const htmlResult = parseOfficialHtmlNotices(bodyText, source.sourceId, targetUrl, response.status);
-        if (htmlResult.blockedReason) {
-          blockedSources.push(source.sourceId);
-          const run: ScanRunRecord = {
-            runId,
-            sourceId: source.sourceId,
-            startedAt: runStartedAt,
-            completedAt: new Date().toISOString(),
-            status: 'blocked_access',
-            noticesChecked: 0,
-            newNoticesFound: 0,
-            corrigendaDetected: 0,
-            duplicatesSkipped: 0,
-            errorMessage: `Stopped cleanly due to ${htmlResult.blockedReason}.`,
-          };
-          await repository.recordScanRun(run);
-          runs.push(run);
-          continue;
-        }
-        rawItems = htmlResult.items;
+      if (discovery.httpErrorStatus) {
+        const run: ScanRunRecord = {
+          runId,
+          sourceId: source.sourceId,
+          adapterId: discovery.adapterId,
+          startedAt: runStartedAt,
+          completedAt: new Date().toISOString(),
+          status: 'failed',
+          noticesChecked: 0,
+          newNoticesFound: 0,
+          corrigendaDetected: 0,
+          duplicatesSkipped: 0,
+          healthIssue: discovery.healthIssue ?? 'http_error',
+          detailPagesFetched: discovery.detailPagesFetched,
+          warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
+          errorMessage: `Portal returned HTTP ${discovery.httpErrorStatus}.`,
+        };
+        await repository.recordScanRun(run);
+        runs.push(run);
+        continue;
       }
 
+      const rawItems: RawFeedItem[] = discovery.items;
+      const runWarnings: string[] = [...discovery.warnings];
       let srcNew = 0;
       let srcCorr = 0;
       let srcDup = 0;
@@ -647,17 +817,54 @@ export async function runDiscoveryPipeline(
         let extraction = extractStructuredNotice(rawItem, source);
         let pdfNote = '';
 
-        // Download & extract official notification PDF when critical fields are still missing
+        // Download & extract official notification PDF when critical fields are still missing.
+        // Always enforces exact per-source allowlist, robots.txt, and per-destination-host rate limit on every hop.
         if (
-          options.enablePdfExtraction &&
+          enablePdfExtraction &&
           rawItem.officialPdfUrl &&
           extraction.uncertainFields.some((f) =>
             ['advtNumber', 'applicationEndDate', 'minEducation', 'ageLimit', 'vacancies'].includes(f)
           )
         ) {
-          await rateLimiter.waitForDomain(rawItem.officialPdfUrl, crawlDelayMs);
           pdfStats.attempted++;
-          const pdfResult = await fetchAndExtractOfficialPdf(rawItem.officialPdfUrl, fetchFn);
+          const pdfResult = await fetchAndExtractOfficialPdf(rawItem.officialPdfUrl, fetchFn, {
+            allowedHostnames: allowedHosts,
+            beforeRequest: async (pdfHopUrl) => {
+              if (!isAllowedOfficialUrl(pdfHopUrl, allowedHosts)) {
+                return { allowed: false, reason: `PDF URL rejected by exact per-source allowlist: ${pdfHopUrl}` };
+              }
+              let crawlDelayMs: number | null = null;
+              if (respectRobots) {
+                const parsed = new URL(pdfHopUrl);
+                const hostKey = parsed.hostname.toLowerCase();
+                if (!robotsCache.has(hostKey)) {
+                  robotsCache.set(
+                    hostKey,
+                    await fetchRobotsForOrigin(pdfHopUrl, fetchFn, allowedHosts, options.baseBackoffMs)
+                  );
+                }
+                const robotsResult = robotsCache.get(hostKey)!;
+                if (robotsResult.state === 'unavailable') {
+                  return {
+                    allowed: false,
+                    reason: robotsResult.reason || `robots.txt unavailable for PDF host ${hostKey}.`,
+                  };
+                }
+                if (robotsResult.state === 'rules' && robotsResult.rules) {
+                  crawlDelayMs = robotsResult.rules.crawlDelayMs;
+                  const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+                  if (!isPathAllowedByRobots(pathAndQuery, robotsResult.rules)) {
+                    return {
+                      allowed: false,
+                      reason: `PDF blocked by robots.txt rule for ${pathAndQuery}`,
+                    };
+                  }
+                }
+              }
+              await rateLimiter.waitForDomain(pdfHopUrl, crawlDelayMs);
+              return { allowed: true };
+            },
+          });
           if (pdfResult.status === 'extracted' && pdfResult.text) {
             pdfStats.extracted++;
             rawItem.rawContent = `${rawItem.rawContent ?? ''}\n${pdfResult.text}`;
@@ -669,6 +876,7 @@ export async function runDiscoveryPipeline(
           } else {
             pdfStats.failed++;
             pdfNote = pdfResult.reason ? `PDF extraction skipped (${pdfResult.status}): ${pdfResult.reason}` : '';
+            if (pdfNote) runWarnings.push(pdfNote);
           }
         }
 
@@ -676,8 +884,15 @@ export async function runDiscoveryPipeline(
           extraction = await extractWithGeminiIfConfigured(
             rawItem.rawContent || rawItem.summaryText || '',
             extraction,
-            rawItem.officialPdfUrl || rawItem.officialUrl
+            rawItem.officialPdfUrl || rawItem.officialUrl,
+            {
+              limiter: geminiLimiter,
+              baseBackoffMs: options.baseBackoffMs,
+            }
           );
+          if (extraction.aiWarnings?.length) {
+            runWarnings.push(...extraction.aiWarnings);
+          }
         }
 
         const contentHash = computeNoticeHash({
@@ -727,9 +942,11 @@ export async function runDiscoveryPipeline(
           const existing = jobsById.get(reconciliation.matchedJobId);
           if (!existing) continue;
           srcCorr++;
-          const mergedNote = [existing.verificationNotes, reconciliation.updatedFields.verificationNotes]
-            .filter(Boolean)
-            .join(' | ');
+          const mergedNote = mergeVerificationNotes(
+            existing.verificationNotes ?? '',
+            reconciliation.updatedFields.verificationNotes ?? '',
+            1000
+          );
           const updatedJob: JobNotification = {
             ...existing,
             ...reconciliation.updatedFields,
@@ -742,7 +959,7 @@ export async function runDiscoveryPipeline(
                 action: (reconciliation.action === 'corrigendum_cancellation'
                   ? 'cancelled'
                   : 'updated') as 'cancelled' | 'updated',
-                note: reconciliation.reason,
+                note: reconciliation.reason.slice(0, 300),
                 byUid: 'system-automated-scanner',
                 byEmail: 'automated-scanner@system',
                 at: now.toISOString(),
@@ -773,7 +990,7 @@ export async function runDiscoveryPipeline(
         }
 
         // New notification candidate
-        const decision = verifyCandidateEvidence(candidate, source, now);
+        const decision = verifyCandidateEvidence(candidate, source, now, allowedHosts);
         candidate.verificationStatus = decision.verificationStatus;
         candidate.verificationNotes = pdfNote ? [...decision.reasons, pdfNote] : decision.reasons;
 
@@ -814,15 +1031,20 @@ export async function runDiscoveryPipeline(
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
+        adapterId: discovery.adapterId,
         startedAt: runStartedAt,
         completedAt: new Date().toISOString(),
-        status: 'success',
+        status: discovery.layoutDrift ? 'partial' : 'success',
         noticesChecked: rawItems.length,
         newNoticesFound: srcNew,
         corrigendaDetected: srcCorr,
         duplicatesSkipped: srcDup,
         verifiedCount: srcVerified,
         pendingCount: srcPending,
+        layoutDrift: discovery.layoutDrift || undefined,
+        healthIssue: discovery.healthIssue ?? undefined,
+        warnings: runWarnings.length > 0 ? runWarnings : undefined,
+        detailPagesFetched: discovery.detailPagesFetched,
       };
       await repository.recordScanRun(run);
       runs.push(run);
@@ -830,6 +1052,7 @@ export async function runDiscoveryPipeline(
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
+        adapterId: resolvedAdapterId,
         startedAt: runStartedAt,
         completedAt: new Date().toISOString(),
         status: 'failed',
@@ -855,6 +1078,7 @@ export async function runDiscoveryPipeline(
 
   // Generate & persist deduplicated personalized daily alerts if repository supports user storage
   let alertsCreated = 0;
+  let createdAlerts: DailyUserAlert[] = [];
   let alertStats: AlertGenerationStats = {
     totalGenerated: 0,
     newMatches: 0,
@@ -863,14 +1087,32 @@ export async function runDiscoveryPipeline(
     statusChanges: 0,
     duplicatesPrevented: 0,
   };
-  if (repository.listRegisteredUsers && repository.saveUserAlerts) {
+  const saveWithCreated =
+    'saveUserAlertsWithCreated' in repository &&
+    typeof (repository as { saveUserAlertsWithCreated?: unknown }).saveUserAlertsWithCreated === 'function'
+      ? (
+          repository as {
+            saveUserAlertsWithCreated: (
+              alerts: DailyUserAlert[]
+            ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
+          }
+        ).saveUserAlertsWithCreated.bind(repository)
+      : null;
+
+  if (repository.listRegisteredUsers && (saveWithCreated || repository.saveUserAlerts)) {
     const users = await repository.listRegisteredUsers();
     const generated = generateDailyUserAlerts(users, Array.from(jobsById.values()), events, now);
     alertStats = generated.stats;
-    alertsCreated = await repository.saveUserAlerts(generated.alerts);
+    if (saveWithCreated) {
+      const persisted = await saveWithCreated(generated.alerts);
+      alertsCreated = persisted.savedCount;
+      createdAlerts = persisted.createdAlerts;
+    } else if (repository.saveUserAlerts) {
+      alertsCreated = await repository.saveUserAlerts(generated.alerts);
+    }
   }
 
-  return {
+  const summary: PipelineSummary = {
     startedAt,
     completedAt: new Date().toISOString(),
     runs,
@@ -886,4 +1128,10 @@ export async function runDiscoveryPipeline(
     alertStats,
     pdfStats,
   };
+
+  if (options.onAlertsSaved) {
+    await options.onAlertsSaved(createdAlerts, summary);
+  }
+
+  return summary;
 }

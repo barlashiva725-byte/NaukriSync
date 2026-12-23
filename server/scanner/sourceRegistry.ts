@@ -7,7 +7,14 @@
  */
 
 import { OFFICIAL_SOURCES } from '../../src/data/officialSources';
-import type { CollectionMethod, ScannerRepository, ScanSourceRecord } from './scannerConfig';
+import {
+  VERIFIED_DEFAULT_FEED_URLS,
+  type CollectionMethod,
+  type ScannerRepository,
+  type ScanSourceRecord,
+} from './scannerConfig';
+
+export { VERIFIED_DEFAULT_FEED_URLS };
 
 export interface SourceCoverageSummary {
   total: number;
@@ -20,10 +27,8 @@ export interface SourceCoverageSummary {
 }
 
 /**
- * Converts `OFFICIAL_SOURCES` entries into `ScanSourceRecord[]`.
- * Note: `src/data/officialSources.ts` currently stores official portal URLs
- * without RSS/JSON `feedUrl` values; all 8 `Permitted HTML` sources can be
- * attempted once live network access & parser tuning are verified.
+ * Converts `OFFICIAL_SOURCES` entries into `ScanSourceRecord[]`, applying
+ * verified official RSS `feedUrl` defaults (overridable via `feedUrlOverrides`).
  */
 export function getOfficialScanSources(options?: {
   onlyAutomatable?: boolean;
@@ -36,7 +41,7 @@ export function getOfficialScanSources(options?: {
     shortCode: src.shortCode,
     officialWebsite: src.officialWebsite,
     officialRecruitmentPage: src.officialRecruitmentPage,
-    feedUrl: overrides[src.sourceId] || undefined,
+    feedUrl: overrides[src.sourceId] || VERIFIED_DEFAULT_FEED_URLS[src.sourceId] || undefined,
     collectionMethod: src.collectionMethod,
     active: src.active,
   }));
@@ -49,7 +54,8 @@ export function getOfficialScanSources(options?: {
 
 /**
  * Loads active sources from the repository (`/sources`) when available and
- * non-empty; otherwise falls back to the curated `OFFICIAL_SOURCES` directory.
+ * non-empty; otherwise falls back to the curated `OFFICIAL_SOURCES` directory
+ * and accurately reports `origin: 'official_registry'`.
  */
 export async function resolvePipelineSources(
   repository: ScannerRepository,

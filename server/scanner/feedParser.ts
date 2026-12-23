@@ -33,12 +33,16 @@ function stripTags(input: string): string {
     .trim();
 }
 
-function resolveSafeUrl(href: string, baseUrl: string): string {
+function resolveSafeUrl(
+  href: string,
+  baseUrl: string,
+  allowedHostnames?: ReadonlySet<string>
+): string {
   const cleaned = decodeHtmlEntities(href).trim();
   if (!cleaned || /^javascript:|^data:|^mailto:|^tel:/i.test(cleaned)) return '';
   try {
     const resolved = new URL(cleaned, baseUrl).toString();
-    return isAllowedOfficialUrl(resolved) ? resolved : '';
+    return isAllowedOfficialUrl(resolved, allowedHostnames) ? resolved : '';
   } catch {
     return '';
   }
@@ -73,11 +77,15 @@ function extractTagText(block: string, tagName: string): string {
   return match ? stripTags(match[1]) : '';
 }
 
-function extractPdfLinkFromText(text: string, baseUrl: string): string {
+function extractPdfLinkFromText(
+  text: string,
+  baseUrl: string,
+  allowedHostnames?: ReadonlySet<string>
+): string {
   const match = /(https?:\/\/[^\s"'<>]+\.pdf(?:\?[^\s"'<>]*)?)/i.exec(decodeHtmlEntities(text));
-  if (match) return resolveSafeUrl(match[1], baseUrl);
+  if (match) return resolveSafeUrl(match[1], baseUrl, allowedHostnames);
   const hrefMatch = /href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i.exec(text);
-  if (hrefMatch) return resolveSafeUrl(hrefMatch[1], baseUrl);
+  if (hrefMatch) return resolveSafeUrl(hrefMatch[1], baseUrl, allowedHostnames);
   return '';
 }
 
@@ -87,7 +95,8 @@ function extractPdfLinkFromText(text: string, baseUrl: string): string {
 export function parseRssOrAtomFeed(
   xml: string,
   sourceId: string,
-  baseUrl: string
+  baseUrl: string,
+  allowedHostnames?: ReadonlySet<string>
 ): RawFeedItem[] {
   const items: RawFeedItem[] = [];
   const isAtom = /<entry[\s>]/i.test(xml) && !/<item[\s>]/i.test(xml);
@@ -104,9 +113,9 @@ export function parseRssOrAtomFeed(
     let link = '';
     if (isAtom) {
       const linkMatch = /<link[^>]+href=["']([^"']+)["'][^>]*>/i.exec(block);
-      link = linkMatch ? resolveSafeUrl(linkMatch[1], baseUrl) : '';
+      link = linkMatch ? resolveSafeUrl(linkMatch[1], baseUrl, allowedHostnames) : '';
     } else {
-      link = resolveSafeUrl(extractTagText(block, 'link'), baseUrl);
+      link = resolveSafeUrl(extractTagText(block, 'link'), baseUrl, allowedHostnames);
     }
 
     const descriptionRaw = isAtom
@@ -115,9 +124,9 @@ export function parseRssOrAtomFeed(
 
     const pdfFromEnc = /<enclosure[^>]+url=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i.exec(block);
     const officialPdfUrl =
-      (pdfFromEnc ? resolveSafeUrl(pdfFromEnc[1], baseUrl) : '') ||
+      (pdfFromEnc ? resolveSafeUrl(pdfFromEnc[1], baseUrl, allowedHostnames) : '') ||
       (link.toLowerCase().includes('.pdf') ? link : '') ||
-      extractPdfLinkFromText(descriptionRaw, baseUrl);
+      extractPdfLinkFromText(descriptionRaw, baseUrl, allowedHostnames);
 
     const officialUrl = link || officialPdfUrl;
     if (!officialUrl) continue;
@@ -145,11 +154,17 @@ export function parseRssOrAtomFeed(
 }
 
 const RECRUITMENT_LINK_RE =
-  /\b(recruit|advt|advertisement|notification|vacancy|vacancies|examination|corrigendum|addendum|amendment|extended|extension|cancelled|cancellation|post|posts|scientist|engineer|constable|officer|clerk|assistant|technician|apprentice|probationary|professor|nursing)\b/i;
+  /\b(recruit(?:ment|ing|ed)?|advt\.?|advertisements?|notifications?|vacanc(?:y|ies)|examinations?|corrigend(?:um|a)|addend(?:um|a)|amendments?|extended|extension|cancelled|cancellation|posts?|scientists?|engineers?|constables?|officers?|clerks?|assistants?|technicians?|apprentices?|probationary|professors?|nursing)\b/i;
 
 export interface HtmlParseResult {
   items: RawFeedItem[];
   blockedReason: 'captcha_detected' | 'auth_required' | null;
+}
+
+export interface HtmlParseOptions {
+  allowedHostnames?: ReadonlySet<string>;
+  /** Allows portal-specific detail URLs even if the anchor text is short/generic (e.g. "View Advt." on UPPSC). */
+  allowHrefPattern?: RegExp;
 }
 
 /**
@@ -160,13 +175,16 @@ export function parseOfficialHtmlNotices(
   html: string,
   sourceId: string,
   baseUrl: string,
-  statusCode?: number
+  statusCode?: number,
+  options?: HtmlParseOptions
 ): HtmlParseResult {
   const blocked = detectAccessChallenge(html, statusCode);
   if (blocked) {
     return { items: [], blockedReason: blocked };
   }
 
+  const allowedHostnames = options?.allowedHostnames;
+  const allowHrefPattern = options?.allowHrefPattern;
   const items: RawFeedItem[] = [];
   const seenUrls = new Set<string>();
   const anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
@@ -175,33 +193,43 @@ export function parseOfficialHtmlNotices(
   while ((match = anchorRe.exec(html)) !== null) {
     const rawHref = match[1];
     const innerText = stripTags(match[2]);
-    if (innerText.length < 8) continue;
+    if (innerText.length < 4) continue;
 
-    const resolvedUrl = resolveSafeUrl(rawHref, baseUrl);
+    const resolvedUrl = resolveSafeUrl(rawHref, baseUrl, allowedHostnames);
     if (!resolvedUrl || seenUrls.has(resolvedUrl)) continue;
 
     const isPdf = /\.pdf(\?|$)/i.test(resolvedUrl);
-    if (!isPdf && !RECRUITMENT_LINK_RE.test(innerText)) continue;
+    const matchesExplicitHref = Boolean(allowHrefPattern?.test(resolvedUrl));
+    if (!matchesExplicitHref && innerText.length < 8) continue;
+    if (!isPdf && !matchesExplicitHref && !RECRUITMENT_LINK_RE.test(innerText)) continue;
 
     // Gather small surrounding snippet (same table row / list item context) for dates/advt hints
     const startIdx = Math.max(0, match.index - 180);
     const endIdx = Math.min(html.length, match.index + match[0].length + 260);
     const contextSnippet = stripTags(html.slice(startIdx, endIdx));
 
-    // Skip generic navigation anchors like "View All Notifications" or "Download PDF"
-    if (/^(view all|read more|click here|download|home|careers|recruitment|notifications?)$/i.test(innerText)) {
+    // Skip generic navigation anchors unless the href matches an explicit portal detail-page pattern
+    if (
+      !matchesExplicitHref &&
+      /^(view all|read more|click here|download|home|careers|recruitment|notifications?)$/i.test(innerText)
+    ) {
       continue;
     }
+
+    const title =
+      matchesExplicitHref && /^(view|view advt\.?|click here|read more|download)$/i.test(innerText) && contextSnippet.length > innerText.length
+        ? contextSnippet.slice(0, 220)
+        : innerText.slice(0, 220);
 
     seenUrls.add(resolvedUrl);
     items.push({
       sourceId,
-      title: innerText.slice(0, 220),
+      title,
       officialUrl: resolvedUrl,
       officialPdfUrl: isPdf ? resolvedUrl : '',
       publicationDate: parseIsoDateLoose(contextSnippet),
       summaryText: contextSnippet.slice(0, 1200),
-      rawContent: `${innerText}\n${contextSnippet}`,
+      rawContent: `${title}\n${contextSnippet}`,
       extractionSource: 'permitted_html',
     });
 
@@ -217,7 +245,8 @@ export function parseOfficialHtmlNotices(
 export function parseOfficialJsonFeed(
   payload: unknown,
   sourceId: string,
-  baseUrl: string
+  baseUrl: string,
+  allowedHostnames?: ReadonlySet<string>
 ): RawFeedItem[] {
   const rows: unknown[] = Array.isArray(payload)
     ? payload
@@ -240,8 +269,8 @@ export function parseOfficialJsonFeed(
 
     const rawUrl = String(obj.officialUrl ?? obj.url ?? obj.link ?? obj.pdfUrl ?? '');
     const rawPdf = String(obj.officialPdfUrl ?? obj.pdfUrl ?? obj.pdf_url ?? '');
-    const officialPdfUrl = resolveSafeUrl(rawPdf, baseUrl);
-    const officialUrl = resolveSafeUrl(rawUrl, baseUrl) || officialPdfUrl;
+    const officialPdfUrl = resolveSafeUrl(rawPdf, baseUrl, allowedHostnames);
+    const officialUrl = resolveSafeUrl(rawUrl, baseUrl, allowedHostnames) || officialPdfUrl;
     if (!officialUrl) continue;
 
     items.push({

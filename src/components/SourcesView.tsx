@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { CalendarClock, ExternalLink, Search } from 'lucide-react';
+import { CalendarClock, ExternalLink, Globe, RotateCcw } from 'lucide-react';
 import { OFFICIAL_SOURCES } from '../data/officialSources';
 import type { OfficialRecruitmentSource } from '../types';
+import { Button, EmptyState, SearchInput, Select } from './ui';
 
 type SourceGroup = OfficialRecruitmentSource['group'];
 
@@ -46,14 +47,22 @@ export function SourcesView() {
     });
   }, [groupFilter, stateFilter, search]);
 
+  const hasFilters = groupFilter !== 'All' || stateFilter !== 'All' || search.trim().length > 0;
+
+  const resetFilters = () => {
+    setGroupFilter('All');
+    setStateFilter('All');
+    setSearch('');
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 tracking-tight">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#142D4E] dark:text-[#F1F5F9] tracking-tight">
             Official Recruitment Sources
           </h1>
-          <p className="text-sm text-slate-600 mt-1 tabular-nums">
+          <p className="text-sm text-[#475569] dark:text-[#CBD5E1] mt-1 tabular-nums">
             {OFFICIAL_SOURCES.length} curated Indian government recruitment portals across Central,
             State PSCs, District, Defence, Railways, Banking, PSUs, Research, Universities, Courts,
             and Health departments.
@@ -62,10 +71,13 @@ export function SourcesView() {
       </div>
 
       {/* Honest Scanner Status Notice */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-start gap-3 text-sm text-slate-700">
-        <CalendarClock className="w-5 h-5 text-slate-600 shrink-0 mt-0.5" />
-        <div>
-          <span className="font-medium text-slate-900">
+      <div className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-4 flex items-start gap-3 text-sm text-[#475569] dark:text-[#CBD5E1]">
+        <CalendarClock
+          className="w-5 h-5 text-[#142D4E] dark:text-[#94A3B8] shrink-0 mt-0.5"
+          aria-hidden="true"
+        />
+        <div className="leading-relaxed">
+          <span className="font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
             Automated scanning status: Not deployed yet.
           </span>{' '}
           Planned schedule is daily at 6:00 PM IST (Cloud Run + Cloud Scheduler). Use the direct
@@ -75,22 +87,20 @@ export function SourcesView() {
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[200px] sm:max-w-xs">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search portal, state, exam..."
-            className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm placeholder:text-slate-400 min-h-[40px]"
-          />
-        </div>
+        <SearchInput
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          onClear={() => setSearch('')}
+          placeholder="Search portal, state, exam..."
+          aria-label="Search official sources"
+          className="flex-1 min-w-[200px] sm:max-w-xs"
+        />
 
-        <select
+        <Select
           value={groupFilter}
           onChange={(e) => setGroupFilter(e.target.value as SourceGroup | 'All')}
           aria-label="Filter by source group"
-          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 min-h-[40px]"
+          className="w-auto min-w-[180px]"
         >
           <option value="All">All groups ({GROUPS.length})</option>
           {GROUPS.map((g) => (
@@ -98,13 +108,13 @@ export function SourcesView() {
               {g}
             </option>
           ))}
-        </select>
+        </Select>
 
-        <select
+        <Select
           value={stateFilter}
           onChange={(e) => setStateFilter(e.target.value)}
           aria-label="Filter by state or jurisdiction"
-          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 min-h-[40px]"
+          className="w-auto min-w-[180px]"
         >
           <option value="All">All jurisdictions</option>
           {availableStates.map((st) => (
@@ -112,39 +122,55 @@ export function SourcesView() {
               {st}
             </option>
           ))}
-        </select>
+        </Select>
+
+        {hasFilters && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={resetFilters}
+            leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+          >
+            Clear
+          </Button>
+        )}
       </div>
 
       {/* Desktop Table */}
-      <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="hidden md:block bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                <th className="py-3 px-5">Organization & Coverage</th>
+              <tr className="border-b border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#111B2E] text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+                <th className="py-3 px-5">Organization &amp; Coverage</th>
                 <th className="py-3 px-4">Group / State</th>
                 <th className="py-3 px-4">Collection Method</th>
                 <th className="py-3 px-4">Last Scan</th>
                 <th className="py-3 px-5 text-right">Official Links</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-[#E2E8F0]/70 dark:divide-[#334155]">
               {filteredSources.map((src) => (
-                <tr key={src.sourceId} className="hover:bg-slate-50/70 transition-colors">
+                <tr
+                  key={src.sourceId}
+                  className="hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B]/60 transition-colors"
+                >
                   <td className="py-3.5 px-5 max-w-sm">
-                    <div className="font-medium text-slate-900">
+                    <div className="font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                       {src.organizationName} ({src.shortCode})
                     </div>
-                    <div className="text-xs text-slate-500 mt-0.5">{src.coverageNotes}</div>
+                    <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-0.5">
+                      {src.coverageNotes}
+                    </div>
                   </td>
-                  <td className="py-3.5 px-4 text-xs text-slate-700 whitespace-nowrap">
+                  <td className="py-3.5 px-4 text-xs text-[#334155] dark:text-[#CBD5E1] whitespace-nowrap">
                     <div>{src.group}</div>
-                    <div className="text-slate-500 mt-0.5">{src.state}</div>
+                    <div className="text-[#64748B] dark:text-[#94A3B8] mt-0.5">{src.state}</div>
                   </td>
-                  <td className="py-3.5 px-4 text-xs text-slate-700 whitespace-nowrap">
+                  <td className="py-3.5 px-4 text-xs text-[#334155] dark:text-[#CBD5E1] whitespace-nowrap">
                     {src.collectionMethod}
                   </td>
-                  <td className="py-3.5 px-4 text-xs text-slate-500 whitespace-nowrap">
+                  <td className="py-3.5 px-4 text-xs text-[#64748B] dark:text-[#94A3B8] whitespace-nowrap">
                     {src.lastSuccessfulScanAt ? src.lastSuccessfulScanAt : 'Not scanned yet'}
                   </td>
                   <td className="py-3.5 px-5 text-right whitespace-nowrap">
@@ -153,7 +179,7 @@ export function SourcesView() {
                         href={src.officialWebsite}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="text-slate-600 hover:text-slate-900 inline-flex items-center gap-1"
+                        className="text-[#475569] dark:text-[#CBD5E1] hover:text-[#142D4E] dark:hover:text-[#F1F5F9] inline-flex items-center gap-1"
                       >
                         Site
                         <ExternalLink className="w-3 h-3" />
@@ -162,7 +188,7 @@ export function SourcesView() {
                         href={src.officialRecruitmentPage}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="text-blue-700 hover:underline inline-flex items-center gap-1"
+                        className="text-[#2563EB] dark:text-[#60A5FA] hover:underline inline-flex items-center gap-1"
                       >
                         Notices
                         <ExternalLink className="w-3 h-3" />
@@ -173,7 +199,7 @@ export function SourcesView() {
               ))}
               {filteredSources.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-10 px-5 text-center text-sm text-slate-600">
+                  <td colSpan={5} className="py-10 px-5 text-center text-sm text-[#64748B] dark:text-[#94A3B8]">
                     No official sources match your current filters.
                   </td>
                 </tr>
@@ -188,25 +214,27 @@ export function SourcesView() {
         {filteredSources.map((src) => (
           <div
             key={src.sourceId}
-            className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5"
+            className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-4 space-y-2.5"
           >
             <div>
-              <div className="text-xs text-slate-500">
+              <div className="text-xs text-[#64748B] dark:text-[#94A3B8]">
                 {src.group} · {src.state}
               </div>
-              <h2 className="text-sm font-semibold text-slate-900 mt-0.5">
+              <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-0.5">
                 {src.organizationName} ({src.shortCode})
               </h2>
-              <p className="text-xs text-slate-600 mt-1">{src.coverageNotes}</p>
+              <p className="text-xs text-[#475569] dark:text-[#CBD5E1] mt-1">{src.coverageNotes}</p>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-              <span className="text-slate-500">{src.collectionMethod} · Not scanned yet</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#E2E8F0] dark:border-[#334155] text-xs">
+              <span className="text-[#64748B] dark:text-[#94A3B8]">
+                {src.collectionMethod} · {src.lastSuccessfulScanAt ? src.lastSuccessfulScanAt : 'Not scanned yet'}
+              </span>
               <div className="flex items-center gap-3 font-medium">
                 <a
                   href={src.officialWebsite}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-slate-700 inline-flex items-center gap-1"
+                  className="text-[#334155] dark:text-[#CBD5E1] inline-flex items-center gap-1"
                 >
                   Site <ExternalLink className="w-3 h-3" />
                 </a>
@@ -214,7 +242,7 @@ export function SourcesView() {
                   href={src.officialRecruitmentPage}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-blue-700 inline-flex items-center gap-1"
+                  className="text-[#2563EB] dark:text-[#60A5FA] inline-flex items-center gap-1"
                 >
                   Notices <ExternalLink className="w-3 h-3" />
                 </a>
@@ -223,9 +251,16 @@ export function SourcesView() {
           </div>
         ))}
         {filteredSources.length === 0 && (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
-            No official sources match your filters.
-          </div>
+          <EmptyState
+            icon={<Globe className="w-5 h-5" />}
+            title="No official sources found"
+            description="Adjust your search or clear the selected group/state filters."
+            action={
+              <Button variant="secondary" size="sm" onClick={resetFilters}>
+                Clear filters
+              </Button>
+            }
+          />
         )}
       </div>
     </div>

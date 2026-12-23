@@ -46,7 +46,8 @@ export function isValidIsoCalendarDate(value: string): boolean {
 export function verifyCandidateEvidence(
   candidate: ExtractedNoticeCandidate,
   source: ScanSourceRecord,
-  now: Date = new Date()
+  now: Date = new Date(),
+  allowedHostnames?: ReadonlySet<string>
 ): VerificationDecision {
   const reasons: string[] = [];
   const job = candidate.extractedJob;
@@ -77,11 +78,11 @@ export function verifyCandidateEvidence(
     };
   }
 
-  if (!isAllowedOfficialUrl(candidate.officialUrl) || candidate.officialUrl.length > 500) {
-    reasons.push('Official source URL is not on an allowlisted Indian government domain (or exceeds 500 chars).');
+  if (!isAllowedOfficialUrl(candidate.officialUrl, allowedHostnames) || candidate.officialUrl.length > 500) {
+    reasons.push('Official source URL is not on an approved official domain (or exceeds 500 chars).');
   }
-  if (!isAllowedOfficialUrl(candidate.officialPdfUrl) || candidate.officialPdfUrl.length > 500) {
-    reasons.push('Missing or non-allowlisted official notification PDF evidence URL.');
+  if (!isAllowedOfficialUrl(candidate.officialPdfUrl, allowedHostnames) || candidate.officialPdfUrl.length > 500) {
+    reasons.push('Missing or non-approved official notification PDF evidence URL.');
   }
   if (!source.active) {
     reasons.push('Recruitment source is inactive.');
@@ -108,16 +109,16 @@ export function verifyCandidateEvidence(
     !candidate.evidence?.title ||
     candidate.evidence.title.confidence !== 'high' ||
     !candidate.evidence?.officialPdfUrl ||
-    !isAllowedOfficialUrl(candidate.evidence.title.sourceUrl) ||
-    !isAllowedOfficialUrl(candidate.evidence.officialPdfUrl.sourceUrl)
+    !isAllowedOfficialUrl(candidate.evidence.title.sourceUrl, allowedHostnames) ||
+    !isAllowedOfficialUrl(candidate.evidence.officialPdfUrl.sourceUrl, allowedHostnames)
   ) {
-    reasons.push('Mandatory evidence snippets are incomplete or point outside official domains.');
+    reasons.push('Mandatory evidence snippets are incomplete or point outside approved official domains.');
   }
   if (
     candidate.evidence?.applicationEndDate &&
-    !isAllowedOfficialUrl(candidate.evidence.applicationEndDate.sourceUrl)
+    !isAllowedOfficialUrl(candidate.evidence.applicationEndDate.sourceUrl, allowedHostnames)
   ) {
-    reasons.push('Closing date evidence source URL is not on an allowlisted official domain.');
+    reasons.push('Closing date evidence source URL is not on an approved official domain.');
   }
   if ((candidate.uncertainFields ?? []).some((f) => ['officialPdfUrl', 'applicationEndDate', 'advtNumber'].includes(f))) {
     reasons.push('One or more critical fields are flagged uncertain.');
@@ -184,12 +185,28 @@ export function reconcileCandidateWithExisting(
     return { action: 'new', reason: 'Matched ID no longer present.' };
   }
 
-  // Handle cancellation notice
+  // Require a strong match (advtNumber=60 or identical PDF=55, or title+deadline>=55)
+  // before modifying, extending, or cancelling an existing job record.
+  if (best.score < 55) {
+    return {
+      action: 'new',
+      reason: `Weak similarity only (score ${best.score} < 55); refusing to mutate existing job ${existing.id}.`,
+    };
+  }
+
+  // Handle cancellation notice (high-confidence match only; never overwrite already Cancelled/Expired)
   if (candidate.noticeKind === 'cancellation') {
+    if (existing.verificationStatus === 'Cancelled' || existing.verificationStatus === 'Expired') {
+      return {
+        action: 'duplicate',
+        matchedJobId: existing.id,
+        reason: `Cancellation notice matched already-${existing.verificationStatus} job ${existing.id}; status preserved.`,
+      };
+    }
     return {
       action: 'corrigendum_cancellation',
       matchedJobId: existing.id,
-      reason: `Cancellation notice matched existing job ${existing.id} (${best.reasons.join('; ')}).`,
+      reason: `Cancellation notice matched existing job ${existing.id} (score ${best.score}; ${best.reasons.join('; ')}).`,
       updatedFields: {
         verificationStatus: 'Cancelled',
         recruitmentStatus: 'Cancelled',
@@ -199,14 +216,31 @@ export function reconcileCandidateWithExisting(
     };
   }
 
-  // Handle deadline extension / revision
+  // Handle deadline extension / revision with real calendar-date validation.
+  // Never silently reactivate Expired or Cancelled jobs!
   const newEndDate = candidate.extractedJob?.applicationEndDate;
+  const startDateValid =
+    !existing.applicationStartDate ||
+    !isValidIsoCalendarDate(existing.applicationStartDate) ||
+    !newEndDate ||
+    newEndDate >= existing.applicationStartDate;
   if (
     candidate.noticeKind === 'deadline_extension' &&
     newEndDate &&
-    ISO_DATE_RE.test(newEndDate) &&
+    isValidIsoCalendarDate(newEndDate) &&
+    startDateValid &&
     newEndDate !== existing.applicationEndDate
   ) {
+    if (existing.verificationStatus === 'Cancelled' || existing.verificationStatus === 'Expired') {
+      return {
+        action: 'corrigendum_update',
+        matchedJobId: existing.id,
+        reason: `Corrigendum mentions new closing date ${newEndDate} for ${existing.verificationStatus} job ${existing.id}; refusing automatic reactivation (manual review required).`,
+        updatedFields: {
+          verificationNotes: `Deadline extension (${newEndDate}) detected on ${existing.verificationStatus} job; status NOT reactivated automatically: ${candidate.title} (${candidate.officialUrl})`,
+        },
+      };
+    }
     return {
       action: 'corrigendum_deadline_change',
       matchedJobId: existing.id,
@@ -218,36 +252,54 @@ export function reconcileCandidateWithExisting(
     };
   }
 
-  // Handle general corrigendum / vacancy revision
+  // Handle deterministic vacancy revision (never update from AI-assisted guesses)
+  const revisedVacancies = candidate.extractedJob?.vacancies;
+  const vacancyEv = candidate.evidence?.vacancies;
+  if (
+    candidate.noticeKind === 'vacancy_revision' &&
+    typeof revisedVacancies === 'number' &&
+    Number.isInteger(revisedVacancies) &&
+    revisedVacancies > 0 &&
+    revisedVacancies <= 2_000_000 &&
+    revisedVacancies !== existing.vacancies &&
+    !candidate.usedAiExtraction &&
+    vacancyEv?.confidence === 'high' &&
+    vacancyEv.extractionMethod !== 'gemini_assisted'
+  ) {
+    return {
+      action: 'corrigendum_update',
+      matchedJobId: existing.id,
+      reason: `Vacancies revised from ${existing.vacancies ?? 'unset'} to ${revisedVacancies}.`,
+      updatedFields: {
+        vacancies: revisedVacancies,
+        verificationNotes: `Vacancies revised to ${revisedVacancies} via official notice: ${candidate.title} (${candidate.officialUrl})`,
+      },
+    };
+  }
+
+  // Handle general corrigendum / addendum
   if (candidate.isCorrigendum) {
     return {
       action: 'corrigendum_update',
       matchedJobId: existing.id,
-      reason: `Corrigendum matched existing job ${existing.id} (${best.reasons.join('; ')}).`,
+      reason: `Corrigendum matched existing job ${existing.id} (score ${best.score}; ${best.reasons.join('; ')}).`,
       updatedFields: {
         verificationNotes: `Corrigendum detected: ${candidate.title} (${candidate.officialUrl})`,
       },
     };
   }
 
-  // Otherwise treat non-corrigendum high-confidence match as duplicate
-  if (best.score >= 55) {
-    return {
-      action: 'duplicate',
-      matchedJobId: existing.id,
-      reason: `Duplicate of ${existing.id}: ${best.reasons.join('; ')}.`,
-    };
-  }
-
+  // High-confidence non-corrigendum match is a duplicate
   return {
-    action: 'new',
-    reason: 'Weak similarity only; treating as distinct pending notification.',
+    action: 'duplicate',
+    matchedJobId: existing.id,
+    reason: `Duplicate of ${existing.id}: ${best.reasons.join('; ')}.`,
   };
 }
 
 /**
  * Automatically sweeps open records whose closing date (IST) has passed,
- * marking them Expired so users never see expired notices as active opportunities.
+ * marking them Expired and recording an audit entry in verificationHistory.
  */
 export function sweepExpiredJobs(
   jobs: JobNotification[],
@@ -266,10 +318,23 @@ export function sweepExpiredJobs(
       continue;
     }
     if (!isJobActive(job, now) && job.applicationEndDate && job.applicationEndDate < today) {
+      const expiredNote = `Application window closed on ${job.applicationEndDate} (IST).`;
       updated.push({
         ...job,
         verificationStatus: 'Expired',
         recruitmentStatus: 'Closed',
+        updatedAt: now.toISOString(),
+        verificationHistory: [
+          ...(job.verificationHistory ?? []),
+          {
+            status: 'Expired' as const,
+            action: 'expired' as const,
+            note: expiredNote.slice(0, 300),
+            byUid: 'system-automated-scanner',
+            byEmail: 'automated-scanner@system',
+            at: now.toISOString(),
+          },
+        ].slice(-25),
       });
       events.push({
         eventId: `expired-${job.id}`,
@@ -277,7 +342,7 @@ export function sweepExpiredJobs(
         jobId: job.id,
         jobTitle: job.title,
         shortOrg: job.shortOrg,
-        summary: `Application window closed on ${job.applicationEndDate} (IST).`,
+        summary: expiredNote,
         officialUrl: job.officialUrl,
         date: today,
       });

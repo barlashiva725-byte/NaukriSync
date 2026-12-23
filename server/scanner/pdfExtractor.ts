@@ -51,9 +51,9 @@ export function hasPdfMagicHeader(bytes: Uint8Array): boolean {
  */
 export async function extractTextFromPdfBytes(
   bytes: Uint8Array,
-  options?: { maxPages?: number; maxTextChars?: number }
+  options?: { maxResponseBytes?: number; maxPages?: number; maxTextChars?: number }
 ): Promise<PdfExtractionResult> {
-  const maxBytes = SCANNER_CONFIG.http.maxResponseBytes;
+  const maxBytes = options?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
   if (bytes.byteLength > maxBytes) {
     return {
       status: 'too_large',
@@ -76,8 +76,8 @@ export async function extractTextFromPdfBytes(
     };
   }
 
-  const maxPages = options?.maxPages ?? DEFAULT_MAX_PAGES;
-  const maxTextChars = options?.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
+  const maxPages = Math.max(1, Math.floor(options?.maxPages ?? DEFAULT_MAX_PAGES));
+  const maxTextChars = Math.max(100, Math.floor(options?.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS));
   let proxy: Awaited<ReturnType<typeof getDocumentProxy>> | null = null;
 
   try {
@@ -87,9 +87,13 @@ export async function extractTextFromPdfBytes(
     proxy = await getDocumentProxy(copy);
     const totalPages = proxy.numPages || 0;
     const pagesExtracted = Math.min(totalPages, maxPages);
+    const targetPages = Array.from({ length: pagesExtracted }, (_, i) => i + 1);
 
-    const { text } = await extractText(proxy, { mergePages: false });
-    const pageTexts = Array.isArray(text) ? text.slice(0, pagesExtracted) : [String(text ?? '')];
+    const { text } =
+      pagesExtracted > 0
+        ? await extractText(proxy, { mergePages: false, pages: targetPages })
+        : { text: [] as string[] };
+    const pageTexts = Array.isArray(text) ? text : [String(text ?? '')];
     const combined = pageTexts
       .join('\n\n')
       .replace(/[ \t]+\n/g, '\n')
@@ -140,12 +144,29 @@ export async function extractTextFromPdfBytes(
  * Fetches an official notification PDF with domain allowlist and redirect guards,
  * size cap, and timeout, then extracts its selectable text.
  */
+export interface PdfFetchOptions {
+  maxResponseBytes?: number;
+  maxPages?: number;
+  maxTextChars?: number;
+  timeoutMs?: number;
+  /** Optional strict per-source exact hostname allowlist. */
+  allowedHostnames?: ReadonlySet<string>;
+  /** Optional per-request compliance hook (robots.txt + per-host rate limiting) run on initial URL and every redirect hop. */
+  beforeRequest?: (url: string) => Promise<{ allowed: boolean; reason?: string }>;
+}
+
+/**
+ * Fetches an official notification PDF with domain allowlist and redirect guards,
+ * per-hop robots.txt/rate-limit enforcement, size cap, and timeout covering body read,
+ * then extracts its selectable text.
+ */
 export async function fetchAndExtractOfficialPdf(
   pdfUrl: string,
   fetchFn: typeof fetch = fetch,
-  options?: { maxResponseBytes?: number; maxPages?: number; maxTextChars?: number; timeoutMs?: number }
+  options?: PdfFetchOptions
 ): Promise<PdfExtractionResult> {
-  if (!isAllowedOfficialUrl(pdfUrl)) {
+  const allowedHosts = options?.allowedHostnames;
+  if (!isAllowedOfficialUrl(pdfUrl, allowedHosts)) {
     return {
       status: 'blocked_domain',
       text: '',
@@ -169,9 +190,10 @@ export async function fetchAndExtractOfficialPdf(
   try {
     let currentUrl = pdfUrl;
     let response: Response | null = null;
+    let redirectedTooMany = false;
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      if (!isAllowedOfficialUrl(currentUrl)) {
+      if (!isAllowedOfficialUrl(currentUrl, allowedHosts)) {
         return {
           status: 'blocked_domain',
           text: '',
@@ -180,6 +202,19 @@ export async function fetchAndExtractOfficialPdf(
           needsOcrOrManualReview: true,
           reason: `Blocked PDF redirect to non-official domain: ${currentUrl}`,
         };
+      }
+      if (options?.beforeRequest) {
+        const prep = await options.beforeRequest(currentUrl);
+        if (!prep.allowed) {
+          return {
+            status: 'blocked_domain',
+            text: '',
+            totalPages: 0,
+            pagesExtracted: 0,
+            needsOcrOrManualReview: true,
+            reason: prep.reason || `Blocked PDF request by robots.txt/policy: ${currentUrl}`,
+          };
+        }
       }
       response = await fetchFn(currentUrl, {
         signal: controller.signal,
@@ -190,7 +225,7 @@ export async function fetchAndExtractOfficialPdf(
         },
       });
 
-      if (response.url && !isAllowedOfficialUrl(response.url)) {
+      if (response.url && !isAllowedOfficialUrl(response.url, allowedHosts)) {
         return {
           status: 'blocked_domain',
           text: '',
@@ -204,10 +239,36 @@ export async function fetchAndExtractOfficialPdf(
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
         if (!location) break;
-        currentUrl = new URL(location, currentUrl).toString();
+        if (hop === MAX_REDIRECTS) {
+          redirectedTooMany = true;
+          break;
+        }
+        const nextUrl = new URL(location, currentUrl).toString();
+        if (!isAllowedOfficialUrl(nextUrl, allowedHosts)) {
+          return {
+            status: 'blocked_domain',
+            text: '',
+            totalPages: 0,
+            pagesExtracted: 0,
+            needsOcrOrManualReview: true,
+            reason: `Blocked PDF redirect to non-official domain: ${nextUrl}`,
+          };
+        }
+        currentUrl = nextUrl;
         continue;
       }
       break;
+    }
+
+    if (redirectedTooMany) {
+      return {
+        status: 'failed',
+        text: '',
+        totalPages: 0,
+        pagesExtracted: 0,
+        needsOcrOrManualReview: true,
+        reason: `Too many redirects (>${MAX_REDIRECTS}) when fetching PDF: ${pdfUrl}`,
+      };
     }
 
     if (!response || !response.ok) {
@@ -250,6 +311,7 @@ export async function fetchAndExtractOfficialPdf(
     }
 
     return await extractTextFromPdfBytes(bytes, {
+      maxResponseBytes: maxBytes,
       maxPages: options?.maxPages,
       maxTextChars: options?.maxTextChars,
     });

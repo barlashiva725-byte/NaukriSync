@@ -546,9 +546,10 @@ export function detectDuplicateJobs(
       score += 60;
     }
 
-    // 2. Identical official notification PDF URL (excluding bare roots)
+    // 2. Identical official notification PDF URL (excluding bare roots, supports query strings like ?v=2)
     const exPdf = normalizeUrlForCompare(existing.officialPdfUrl);
-    if (normPdf && exPdf && normPdf === exPdf && normPdf.endsWith('.pdf')) {
+    const isPdfCompare = /\.pdf(?:$|\?)/i.test(normPdf) || /[?&](?:file|doc|pdf)=[^&]*\.pdf(?:&|$)/i.test(normPdf);
+    if (normPdf && exPdf && normPdf === exPdf && isPdfCompare) {
       reasons.push('Identical official notification PDF URL');
       score += 55;
     }

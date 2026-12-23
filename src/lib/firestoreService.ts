@@ -245,6 +245,39 @@ export async function createUserProfile(
 
 const inFlightEnsureProfile = new Map<string, Promise<StudentProfile>>();
 
+function isTransientOfflineError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code: unknown }).code).toLowerCase()
+      : '';
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    msg.includes('client is offline') ||
+    msg.includes('backend didn\'t respond') ||
+    msg.includes('unavailable') ||
+    msg.includes('timeout')
+  );
+}
+
+async function retryOnTransientOffline<T>(operation: () => Promise<T>): Promise<T> {
+  const delaysMs = [1200, 2500];
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt === delaysMs.length || !isTransientOfflineError(error)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
+    }
+  }
+  throw lastError;
+}
+
 export async function ensureUserProfile(
   uid: string,
   fallbackName: string,
@@ -258,18 +291,9 @@ export async function ensureUserProfile(
     const ref = doc(db, 'users', uid);
 
     // Step 1: Read first so existing profiles never trigger an unnecessary create/write check.
-    // Retry once if the preview iframe's first Firestore long-poll handshake briefly reports offline.
+    // Retry briefly if the initial Firestore transport handshake reports transient offline state.
     try {
-      let existingSnap;
-      try {
-        existingSnap = await getDoc(ref);
-      } catch (firstErr) {
-        const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : String(firstErr).toLowerCase();
-        const isTransient = msg.includes('client is offline') || msg.includes('unavailable') || msg.includes('timeout');
-        if (!isTransient) throw firstErr;
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-        existingSnap = await getDoc(ref);
-      }
+      const existingSnap = await retryOnTransientOffline(() => getDoc(ref));
       if (existingSnap.exists()) {
         return parseUserProfileData(existingSnap.data());
       }
@@ -577,7 +601,7 @@ export async function fetchTrackedJobs(
       where('ownerId', '==', uid),
       limit(100)
     );
-    const snap = await getDocs(q);
+    const snap = await retryOnTransientOffline(() => getDocs(q));
     const map: Record<string, JobTrackingRecord> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data();
@@ -681,7 +705,7 @@ export async function fetchNotificationStates(uid: string): Promise<Record<strin
       where('ownerId', '==', uid),
       limit(100)
     );
-    const snap = await getDocs(q);
+    const snap = await retryOnTransientOffline(() => getDocs(q));
     const map: Record<string, boolean> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data();

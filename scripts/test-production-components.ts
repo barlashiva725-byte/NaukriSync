@@ -272,14 +272,14 @@ async function run() {
     assert.equal((await repo.listKnownContentHashes()).size, 2);
   });
 
-  await test('resolvePipelineSources prefers /sources collection and falls back to OFFICIAL_SOURCES when empty', async () => {
+  await test('resolvePipelineSources prefers /sources collection and accurately reports official_registry fallback when empty', async () => {
     const db = new FakeFirestoreClient();
     const clock = createClock('2026-12-22T06:00:00Z');
     const repo = new FirestoreScannerRepository(db, clock, { onlyAutomatableFallback: true });
 
     const fallback = await resolvePipelineSources(repo, { onlyAutomatable: true });
-    assert.equal(fallback.origin, 'repository'); // repo returned static OFFICIAL_SOURCES fallback
-    assert.equal(fallback.sources.length, 8);
+    assert.equal(fallback.origin, 'official_registry');
+    assert.equal(fallback.sources.length, 13);
 
     await db.collection('sources').doc('src-custom-upsc').set({
       sourceId: 'src-custom-upsc',
@@ -292,6 +292,7 @@ async function run() {
     });
 
     const fromDb = await resolvePipelineSources(repo, { onlyAutomatable: true });
+    assert.equal(fromDb.origin, 'repository');
     assert.equal(fromDb.sources.length, 1);
     assert.equal(fromDb.sources[0].sourceId, 'src-custom-upsc');
   });
@@ -347,7 +348,7 @@ async function run() {
     assert.ok(u1.existingAlertIds?.has('alert-old'));
   });
 
-  await test('saveUserAlerts prevents duplicate creation and preserves existing read: true flag', async () => {
+  await test('saveUserAlerts and saveUserAlertsWithCreated prevent duplicates and preserve read: true flag', async () => {
     const db = new FakeFirestoreClient();
     const clock = createClock('2026-12-22T06:00:00Z');
     const repo = new FirestoreScannerRepository(db, clock);
@@ -368,10 +369,15 @@ async function run() {
       createdAt: '2026-12-22T06:00:00Z',
     };
 
-    assert.equal(await repo.saveUserAlerts([alert]), 1);
+    const first = await repo.saveUserAlertsWithCreated([alert]);
+    assert.equal(first.savedCount, 1);
+    assert.deepEqual(first.createdAlerts.map((a) => a.id), ['match-u1-job1']);
     await repo.markAlertRead('u1', 'match-u1-job1', true);
 
-    // Second save with same ID must skip and keep read: true!
+    // Second save with same ID must skip, return empty createdAlerts, and keep read: true!
+    const second = await repo.saveUserAlertsWithCreated([alert]);
+    assert.equal(second.savedCount, 0);
+    assert.equal(second.createdAlerts.length, 0);
     assert.equal(await repo.saveUserAlerts([alert]), 0);
     const list = await repo.listUserAlerts('u1');
     assert.equal(list.length, 1);
@@ -524,12 +530,137 @@ async function run() {
     assert.equal((await repo.listUserFcmTokens('u1')).length, 501);
   });
 
-  await test('Cloud Run Express app exposes /healthz and fails closed on /internal/run-discovery', async () => {
+  await test('Cloud Run Express app forwards onlyAutomatable and dispatches only newly created alerts in disabled_dry_run mode', async () => {
     const db = new FakeFirestoreClient();
     const clock = createClock('2026-12-22T06:30:00Z');
     const repo = new FirestoreScannerRepository(db, clock);
-    const app = createCloudRunApp({ repository: repo });
-    assert.equal(typeof app, 'function');
+
+    await db.collection('users').doc('ep-u1').set({
+      ...createEmptyProfile('Kiran', 'kiran@example.in'),
+      dateOfBirth: '2001-03-10',
+      gender: 'Female',
+      nationality: 'Indian',
+      category: 'General',
+      educationLevel: 'Graduate',
+      currentEducationStatus: 'Completed',
+      stream: 'Engineering',
+      branchSpecialization: 'Computer Science',
+    });
+
+    await db.collection('sources').doc('src-ssc').set({
+      sourceId: 'src-ssc',
+      organizationName: 'Staff Selection Commission',
+      shortCode: 'SSC',
+      officialWebsite: 'https://ssc.gov.in',
+      officialRecruitmentPage: 'https://ssc.gov.in/notices',
+      feedUrl: 'https://ssc.gov.in/api/ep.json',
+      collectionMethod: 'Official API',
+      active: true,
+    });
+    await db.collection('sources').doc('src-rpsc').set({
+      sourceId: 'src-rpsc',
+      organizationName: 'Rajasthan Public Service Commission',
+      shortCode: 'RPSC',
+      officialWebsite: 'https://rpsc.rajasthan.gov.in',
+      officialRecruitmentPage: 'https://rpsc.rajasthan.gov.in/advertisements',
+      collectionMethod: 'Manual PDF Review',
+      active: true,
+    });
+
+    let sendCalls = 0;
+    const mockMessaging = {
+      async sendEachForMulticast(msg: FcmMulticastMessage) {
+        sendCalls++;
+        return {
+          successCount: msg.tokens.length,
+          failureCount: 0,
+          responses: msg.tokens.map(() => ({ success: true })),
+        };
+      },
+    };
+    const dispatcher = new FcmNotificationDispatcher(repo, mockMessaging, { enabled: false });
+    const dispatchedBatches: DailyUserAlert[][] = [];
+    const originalDispatch = dispatcher.dispatchAlerts.bind(dispatcher);
+    dispatcher.dispatchAlerts = async (alerts) => {
+      dispatchedBatches.push(alerts);
+      return originalDispatch(alerts);
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/robots.txt')) return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      return new Response(
+        JSON.stringify({
+          notifications: [
+            {
+              title: 'SSC Entrypoint Test 2026',
+              advtNumber: 'SSC/EP/2026',
+              officialUrl: 'https://ssc.gov.in/ep-2026',
+              officialPdfUrl: 'https://ssc.gov.in/files/ep-2026.pdf',
+              date: '2026-12-20',
+              summary: 'Total vacancies: 40. Last date to apply: 2027-01-20.',
+              structuredPayload: {
+                minAge: 18,
+                maxAgeGeneral: 30,
+                minEducation: 'Graduate',
+                allowedStreams: ['Any'],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const app = createCloudRunApp({
+      repository: repo,
+      verifyBearerToken: (tok) => tok === 'ep-token',
+      fcmDispatcher: dispatcher,
+      fetchFn: mockFetch,
+    });
+
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const res1 = await fetch(`${baseUrl}/internal/run-discovery`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ep-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ onlyAutomatable: true, enablePdfExtraction: false }),
+      });
+      const json1 = (await res1.json()) as { ok: boolean; sourcesProcessed: number; alertsCreated: number };
+      assert.equal(res1.status, 200);
+      assert.equal(json1.ok, true);
+      assert.equal(json1.sourcesProcessed, 1, 'onlyAutomatable: true must exclude Manual PDF Review source');
+      assert.ok(json1.alertsCreated >= 1);
+      assert.equal(dispatchedBatches.length, 1);
+      assert.equal(dispatchedBatches[0].length, json1.alertsCreated);
+      assert.equal(sendCalls, 0, 'disabled_dry_run must never call sendEachForMulticast');
+
+      const res2 = await fetch(`${baseUrl}/internal/run-discovery`, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ep-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ onlyAutomatable: false, enablePdfExtraction: false }),
+      });
+      const json2 = (await res2.json()) as { ok: boolean; sourcesProcessed: number; alertsCreated: number };
+      assert.equal(res2.status, 200);
+      assert.equal(json2.ok, true);
+      assert.equal(json2.sourcesProcessed, 2, 'onlyAutomatable: false must include Manual PDF Review source');
+      assert.equal(json2.alertsCreated, 0);
+      assert.equal(dispatchedBatches.length, 1, 'Must not dispatch FCM when 0 new alerts were created');
+      assert.equal(sendCalls, 0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   console.log(`\nALL ${passed} PRODUCTION COMPONENT TESTS PASSED.`);

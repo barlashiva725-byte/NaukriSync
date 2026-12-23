@@ -12,18 +12,31 @@
 
 import {
   ALLOWLISTED_OFFICIAL_HOSTNAMES,
-  PERMITTED_GOV_SUFFIXES,
   SCANNER_CONFIG,
 } from './scannerConfig';
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
+function normalizeHostname(hostname: string): string {
+  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
+
+function isNonPublicIpv4Octets(a: number, b: number): boolean {
+  if (a === 0 || a === 10 || a === 127) return true; // unspecified, RFC1918, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 192 && b === 0) return true; // IETF protocol / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+  return false;
+}
+
+function isPrivateOrNonPublicHost(hostname: string): boolean {
+  const lower = normalizeHostname(hostname);
   if (
+    !lower ||
     lower === 'localhost' ||
-    lower === '127.0.0.1' ||
-    lower === '::1' ||
-    lower === '0.0.0.0' ||
-    lower === '169.254.169.254' ||
+    lower.endsWith('.localhost') ||
     lower === 'metadata.google.internal' ||
     lower.endsWith('.local') ||
     lower.endsWith('.internal')
@@ -31,38 +44,70 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
     return true;
   }
 
+  // Standard dotted IPv4 literal
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
   if (ipv4Match) {
     const a = Number(ipv4Match[1]);
     const b = Number(ipv4Match[2]);
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return isNonPublicIpv4Octets(a, b);
+  }
+
+  // Reject decimal/hex/octal single-integer or short-form IPv4 literals (e.g., 2130706433, 0x7f000001, 127.1)
+  if (/^\d+$/.test(lower) || /^0x[0-9a-f]+$/i.test(lower) || /^[\d.]+$/.test(lower)) {
+    return true;
+  }
+
+  // IPv6 literals (loopback, unspecified, link-local, unique-local, multicast, IPv4-mapped)
+  if (lower.includes(':')) {
+    if (
+      lower === '::' ||
+      lower === '::1' ||
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('ff') ||
+      lower.startsWith('::ffff:')
+    ) {
+      return true;
+    }
+    return true; // Reject raw IPv6 literals entirely (no official source uses bare IPv6)
   }
 
   return false;
 }
 
-export function isOfficialHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/\.$/, '');
-  if (!lower || isPrivateOrLoopbackHost(lower)) return false;
-  if (ALLOWLISTED_OFFICIAL_HOSTNAMES.has(lower)) return true;
-  for (const allowed of ALLOWLISTED_OFFICIAL_HOSTNAMES) {
-    const bare = allowed.replace(/^www\./, '');
-    if (lower === bare || lower.endsWith(`.${bare}`)) return true;
-  }
-  return PERMITTED_GOV_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+/**
+ * Strict exact-hostname allowlist check.
+ * - No wildcard subdomain matching (`evil.rbi.org.in` is rejected).
+ * - No arbitrary `.gov.in` or `.nic.in` suffix matching.
+ * - Rejects loopback, private, link-local, metadata, and raw IP hosts.
+ * - When `allowedHostnames` is supplied, validates strictly against that source's set.
+ */
+export function isOfficialHostname(
+  hostname: string,
+  allowedHostnames: ReadonlySet<string> = ALLOWLISTED_OFFICIAL_HOSTNAMES
+): boolean {
+  const lower = normalizeHostname(hostname);
+  if (!lower || isPrivateOrNonPublicHost(lower)) return false;
+  return allowedHostnames.has(lower);
 }
 
-export function isAllowedOfficialUrl(rawUrl: string): boolean {
+export function isAllowedOfficialUrl(
+  rawUrl: string,
+  allowedHostnames?: ReadonlySet<string>
+): boolean {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
     if (parsed.username || parsed.password) return false;
-    return isOfficialHostname(parsed.hostname);
+    return isOfficialHostname(parsed.hostname, allowedHostnames);
   } catch {
     return false;
   }
@@ -126,11 +171,12 @@ export function parseRobotsTxt(robotsText: string): RobotsRules {
 
 function matchesRobotsPattern(pathAndQuery: string, pattern: string): boolean {
   if (!pattern) return false;
-  const escaped = pattern
+  const endAnchored = pattern.endsWith('$');
+  const core = endAnchored ? pattern.slice(0, -1) : pattern;
+  const escaped = core
     .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*');
-  const endAnchored = escaped.endsWith('$');
-  const finalPattern = endAnchored ? `^${escaped}` : `^${escaped}`;
+  const finalPattern = endAnchored ? `^${escaped}$` : `^${escaped}`;
   return new RegExp(finalPattern).test(pathAndQuery);
 }
 

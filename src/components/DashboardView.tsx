@@ -6,13 +6,14 @@ import {
   CheckCircle2,
   Clock,
   Info,
-  Search,
+  RotateCcw,
   XCircle,
 } from 'lucide-react';
-import { RECRUITMENT_CATEGORIES } from '../data/indianStates';
+import { EDUCATION_LEVELS, RECRUITMENT_CATEGORIES } from '../data/indianStates';
 import type {
   ActiveRoute,
   DataVerificationStatus,
+  EducationLevel,
   EligibilityResult,
   JobNotification,
   JobTrackingRecord,
@@ -22,6 +23,15 @@ import type {
 import { computeExactAge, formatIndianDate, getTodayIST } from '../utils/eligibility';
 import { computeProfileCompletion } from '../utils/validation';
 import { isVerifiedActiveJob } from '../utils/jobValidation';
+import {
+  Button,
+  EmptyState,
+  Pagination,
+  ProgressBar,
+  SearchInput,
+  Select,
+  StatusLabel,
+} from './ui';
 
 type MatchFilter =
   | 'all'
@@ -31,14 +41,13 @@ type MatchFilter =
   | 'applied'
   | 'not_eligible';
 
-type VerificationFilter =
-  | 'active_all'
-  | 'verified'
-  | 'pending'
-  | 'sample'
-  | 'closed';
+type VerificationFilter = 'active_all' | 'verified' | 'pending' | 'sample' | 'closed';
+
+type DeadlineFilter = 'all' | '7d' | '14d' | '30d';
 
 type SortOption = 'deadline' | 'vacancies' | 'status';
+
+const PAGE_SIZE = 12;
 
 interface DashboardViewProps {
   profile: StudentProfile;
@@ -79,8 +88,13 @@ export function DashboardView({
   const [filter, setFilter] = useState<MatchFilter>('all');
   const [verificationFilter, setVerificationFilter] = useState<VerificationFilter>('active_all');
   const [category, setCategory] = useState<RecruitmentCategory | 'All'>('All');
+  const [educationFilter, setEducationFilter] = useState<Exclude<EducationLevel, ''> | 'All'>('All');
+  const [stateFilter, setStateFilter] = useState<string>('All');
+  const [orgFilter, setOrgFilter] = useState<string>('All');
+  const [deadlineFilter, setDeadlineFilter] = useState<DeadlineFilter>('all');
   const [sortBy, setSortBy] = useState<SortOption>('deadline');
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
 
   const completion = useMemo(() => computeProfileCompletion(profile), [profile]);
 
@@ -88,6 +102,22 @@ export function DashboardView({
     if (!profile.dateOfBirth || !/^\d{4}-\d{2}-\d{2}$/.test(profile.dateOfBirth)) return null;
     return computeExactAge(profile.dateOfBirth, getTodayIST()).years;
   }, [profile.dateOfBirth]);
+
+  const availableStates = useMemo(() => {
+    const set = new Set<string>();
+    for (const j of jobs) {
+      if (j.state) set.add(j.state);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [jobs]);
+
+  const availableOrgs = useMemo(() => {
+    const set = new Set<string>();
+    for (const j of jobs) {
+      if (j.shortOrg) set.add(j.shortOrg);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [jobs]);
 
   const stats = useMemo(() => {
     let eligibleVerifiedOpen = 0;
@@ -219,9 +249,17 @@ export function DashboardView({
       if (verificationFilter === 'closed' && !res.isClosed) return false;
 
       if (category !== 'All' && job.recruitmentCategory !== category) return false;
+      if (educationFilter !== 'All' && job.minEducation !== educationFilter) return false;
+      if (stateFilter !== 'All' && job.state !== stateFilter) return false;
+      if (orgFilter !== 'All' && job.shortOrg !== orgFilter) return false;
+      if (deadlineFilter !== 'all') {
+        const maxDays = deadlineFilter === '7d' ? 7 : deadlineFilter === '14d' ? 14 : 30;
+        if (res.isClosed || res.daysLeft > maxDays) return false;
+      }
+
       if (q) {
         const hay =
-          `${job.title} ${job.organization} ${job.shortOrg} ${job.recruitmentCategory} ${job.advtNumber} ${job.state}`.toLowerCase();
+          `${job.title} ${job.organization} ${job.shortOrg} ${job.recruitmentCategory} ${job.advtNumber} ${job.state} ${job.minEducation}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
 
@@ -250,17 +288,58 @@ export function DashboardView({
       if (ra.isClosed !== rb.isClosed) return ra.isClosed ? 1 : -1;
       return ra.daysLeft - rb.daysLeft;
     });
-  }, [jobs, resultsMap, trackedMap, filter, verificationFilter, category, search, sortBy]);
+  }, [
+    jobs,
+    resultsMap,
+    trackedMap,
+    filter,
+    verificationFilter,
+    category,
+    educationFilter,
+    stateFilter,
+    orgFilter,
+    deadlineFilter,
+    search,
+    sortBy,
+  ]);
+
+  const hasActiveFilters =
+    filter !== 'all' ||
+    verificationFilter !== 'active_all' ||
+    category !== 'All' ||
+    educationFilter !== 'All' ||
+    stateFilter !== 'All' ||
+    orgFilter !== 'All' ||
+    deadlineFilter !== 'all' ||
+    search.trim().length > 0;
+
+  const resetAllFilters = () => {
+    setFilter('all');
+    setVerificationFilter('active_all');
+    setCategory('All');
+    setEducationFilter('All');
+    setStateFilter('All');
+    setOrgFilter('All');
+    setDeadlineFilter('all');
+    setSearch('');
+    setPage(1);
+  };
+
+  const totalPages = Math.max(1, Math.ceil(filteredJobs.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageJobs = filteredJobs.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  const firstName = profile.fullName ? profile.fullName.trim().split(' ')[0] : '';
 
   return (
     <div className="space-y-8">
-      {/* Header */}
+      {/* Welcome & Profile Summary Header */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-900 tracking-tight">
-            Eligibility Dashboard
+        <div className="space-y-1">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#142D4E] dark:text-[#F1F5F9] tracking-tight">
+            {firstName ? `Welcome, ${firstName}` : 'Eligibility Dashboard'}
           </h1>
-          <p className="text-sm text-slate-600 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <p className="text-sm text-[#475569] dark:text-[#CBD5E1] flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span>{currentAge !== null ? `${currentAge} yrs` : 'DOB not provided'}</span>
             <span aria-hidden="true">·</span>
             <span>{profile.category || 'Category not provided'}</span>
@@ -281,7 +360,7 @@ export function DashboardView({
         <button
           type="button"
           onClick={() => onNavigate('profile')}
-          className="self-start md:self-auto px-4 py-2 text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap min-h-[40px]"
+          className="self-start md:self-auto px-4 py-2 text-sm font-medium text-[#142D4E] dark:text-[#E2E8F0] bg-white dark:bg-[#18253D] border border-[#CBD5E1] dark:border-[#475569] rounded-lg hover:bg-[#F1F5F9] dark:hover:bg-[#1E2F4B] transition-colors whitespace-nowrap min-h-[42px] tabular-nums"
         >
           Profile {completion.overallPercentage}% complete
         </button>
@@ -289,20 +368,24 @@ export function DashboardView({
 
       {/* Honest Data Verification Notice when catalog only has sample/pending data */}
       {stats.verifiedCount === 0 && (
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-sm text-slate-700">
-            <Info className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+        <div className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm text-[#475569] dark:text-[#CBD5E1]">
+            <Info className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
             <span>
-              Showing <span className="font-medium text-slate-900">Sample / Demo</span> and{' '}
-              <span className="font-medium text-slate-900">Pending Verification</span> reference
-              records ({stats.sampleCount} sample open, {stats.closedCount} expired). Verify dates,
-              vacancies, and fees in official PDFs before applying.
+              Showing{' '}
+              <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">Sample / Demo</span>{' '}
+              and{' '}
+              <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                Pending Verification
+              </span>{' '}
+              reference records ({stats.sampleCount} sample open, {stats.closedCount} expired).
+              Verify dates, vacancies, and fees in official PDFs before applying.
             </span>
           </div>
           <button
             type="button"
             onClick={() => onNavigate('sources')}
-            className="self-start sm:self-auto text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
+            className="self-start sm:self-auto text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
           >
             Open Source Directory
           </button>
@@ -311,44 +394,58 @@ export function DashboardView({
 
       {/* Incomplete profile callout */}
       {completion.overallPercentage < 60 && (
-        <div className="bg-white border border-amber-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900">
-                Complete your profile for accurate matching
-              </h2>
-              <p className="text-sm text-slate-600 mt-0.5">
-                Missing fields are flagged as Manual Verification Required instead of failing your
-                eligibility. Add DOB, category, qualification, and domicile state to refine results.
-              </p>
+        <div className="bg-white dark:bg-[#18253D] border border-[#FDE68A] dark:border-[#92400E]/60 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+          <div className="space-y-3 flex-1 min-w-0">
+            <div className="flex items-start gap-3">
+              <AlertCircle
+                className="w-5 h-5 text-[#B45309] dark:text-[#FBBF24] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div>
+                <h2 className="text-sm font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
+                  Complete your profile for accurate matching
+                </h2>
+                <p className="text-sm text-[#475569] dark:text-[#CBD5E1] mt-0.5">
+                  Missing fields are flagged as Manual Verification Required instead of failing your
+                  eligibility. Add DOB, category, qualification, and domicile state to refine results.
+                </p>
+              </div>
             </div>
+            <ProgressBar
+              value={completion.overallPercentage}
+              label="Profile completeness"
+              tone="teal"
+              className="max-w-sm"
+            />
           </div>
-          <button
-            type="button"
+          <Button
+            variant="primary"
             onClick={() => onNavigate('profile')}
-            className="self-start sm:self-auto px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+            className="self-start sm:self-auto shrink-0"
           >
             Complete profile
-          </button>
+          </Button>
         </div>
       )}
 
       {/* 4-Column Flat KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 divide-x divide-slate-200 overflow-hidden">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-[#E2E8F0] dark:bg-[#334155] border border-[#E2E8F0] dark:border-[#334155] rounded-xl overflow-hidden">
         <button
           type="button"
           onClick={() => {
             setVerificationFilter('active_all');
             setFilter('eligible');
+            setPage(1);
           }}
-          className="p-5 text-left hover:bg-slate-50 transition-colors"
+          className="p-4 sm:p-5 text-left bg-white dark:bg-[#18253D] hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B] transition-colors"
         >
-          <div className="text-xs font-medium text-slate-500">Verified eligible (open)</div>
-          <div className="font-mono text-3xl font-semibold text-emerald-700 tabular-nums mt-2">
+          <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+            Verified eligible (open)
+          </div>
+          <div className="font-mono text-3xl font-semibold text-[#15803D] dark:text-[#4ADE80] tabular-nums mt-2">
             {stats.eligibleVerifiedOpen}
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1 tabular-nums">
             +{stats.eligibleSampleOpen} sample/demo matches
           </div>
         </button>
@@ -358,54 +455,72 @@ export function DashboardView({
           onClick={() => {
             setVerificationFilter('active_all');
             setFilter('manual_verification');
+            setPage(1);
           }}
-          className="p-5 text-left hover:bg-slate-50 transition-colors"
+          className="p-4 sm:p-5 text-left bg-white dark:bg-[#18253D] hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B] transition-colors"
         >
-          <div className="text-xs font-medium text-slate-500">Manual verification</div>
-          <div className="font-mono text-3xl font-semibold text-amber-700 tabular-nums mt-2">
+          <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+            Manual verification
+          </div>
+          <div className="font-mono text-3xl font-semibold text-[#B45309] dark:text-[#FBBF24] tabular-nums mt-2">
             {stats.manualReviewOpen}
           </div>
-          <div className="text-xs text-slate-500 mt-1 tabular-nums">
+          <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1 tabular-nums">
             {stats.closingSoon} closing within 14d (IST)
           </div>
         </button>
 
         <button
           type="button"
-          onClick={() => setFilter('saved')}
-          className="p-5 text-left hover:bg-slate-50 transition-colors"
+          onClick={() => {
+            setFilter('saved');
+            setPage(1);
+          }}
+          className="p-4 sm:p-5 text-left bg-white dark:bg-[#18253D] hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B] transition-colors"
         >
-          <div className="text-xs font-medium text-slate-500">Tracked exams</div>
-          <div className="font-mono text-3xl font-semibold text-slate-900 tabular-nums mt-2">
+          <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">Tracked exams</div>
+          <div className="font-mono text-3xl font-semibold text-[#142D4E] dark:text-[#F1F5F9] tabular-nums mt-2">
             {stats.saved}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Saved or in progress</div>
+          <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+            Saved or in progress
+          </div>
         </button>
 
         <button
           type="button"
-          onClick={() => setFilter('applied')}
-          className="p-5 text-left hover:bg-slate-50 transition-colors"
+          onClick={() => {
+            setFilter('applied');
+            setPage(1);
+          }}
+          className="p-4 sm:p-5 text-left bg-white dark:bg-[#18253D] hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B] transition-colors"
         >
-          <div className="text-xs font-medium text-slate-500">Applications submitted</div>
-          <div className="font-mono text-3xl font-semibold text-blue-700 tabular-nums mt-2">
+          <div className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+            Applications submitted
+          </div>
+          <div className="font-mono text-3xl font-semibold text-[#2563EB] dark:text-[#60A5FA] tabular-nums mt-2">
             {stats.applied}
           </div>
-          <div className="text-xs text-slate-500 mt-1">Applied / Admit Card / Result</div>
+          <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+            Applied / Admit Card / Result
+          </div>
         </button>
       </div>
 
-      {/* Verified Official Notifications Strip (when genuinely verified live records exist) */}
+      {/* Verified Official Notifications Strip */}
       {verifiedHighlights.length > 0 && (
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-lg font-semibold text-slate-900">
+            <h2 className="font-display text-lg font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
               Verified official notifications
             </h2>
             <button
               type="button"
-              onClick={() => setVerificationFilter('verified')}
-              className="text-xs font-semibold text-emerald-700 hover:underline"
+              onClick={() => {
+                setVerificationFilter('verified');
+                setPage(1);
+              }}
+              className="text-xs font-semibold text-[#15803D] dark:text-[#4ADE80] hover:underline"
             >
               View all verified ({stats.verifiedCount})
             </button>
@@ -418,24 +533,30 @@ export function DashboardView({
                   key={job.id}
                   type="button"
                   onClick={() => onSelectJob(job.id)}
-                  className="bg-white border border-emerald-200 rounded-xl p-5 text-left hover:border-emerald-300 transition-colors flex flex-col justify-between gap-3"
+                  className="bg-white dark:bg-[#18253D] border border-[#BBF7D0] dark:border-[#15803D]/50 rounded-xl p-5 text-left hover:border-[#15803D] dark:hover:border-[#4ADE80] transition-colors flex flex-col justify-between gap-3"
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-emerald-700 font-medium truncate">
+                      <span className="text-[#15803D] dark:text-[#4ADE80] font-semibold truncate">
                         Verified · {job.shortOrg}
                       </span>
-                      <span className="font-mono text-slate-600 tabular-nums shrink-0">
+                      <span className="font-mono text-[#475569] dark:text-[#CBD5E1] tabular-nums shrink-0">
                         {res ? `${res.daysLeft}d left` : 'Open'}
                       </span>
                     </div>
-                    <h3 className="text-sm font-semibold text-slate-900 mt-1.5 leading-snug">
+                    <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-1.5 leading-snug">
                       {job.title}
                     </h3>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-slate-600 pt-3 border-t border-slate-100 tabular-nums">
+                  <div className="flex items-center justify-between text-xs text-[#64748B] dark:text-[#94A3B8] pt-3 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
                     <span>{formatVacancies(job.vacancies)}</span>
-                    <span>{res?.status === 'eligible' ? 'Eligible' : res?.status === 'manual_verification' ? 'Manual verify' : 'Check details'}</span>
+                    <span>
+                      {res?.status === 'eligible'
+                        ? 'Eligible'
+                        : res?.status === 'manual_verification'
+                        ? 'Manual verify'
+                        : 'Check details'}
+                    </span>
                   </div>
                 </button>
               );
@@ -447,8 +568,8 @@ export function DashboardView({
       {/* Urgent Deadlines Strip */}
       {urgentJobs.length > 0 && (
         <section className="space-y-3">
-          <h2 className="font-display text-lg font-semibold text-slate-900">
-            Closing soon (IST)
+          <h2 className="font-display text-lg font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
+            Upcoming deadlines (IST)
           </h2>
           <div className="grid md:grid-cols-3 gap-4">
             {urgentJobs.map((job) => {
@@ -458,22 +579,22 @@ export function DashboardView({
                   key={job.id}
                   type="button"
                   onClick={() => onSelectJob(job.id)}
-                  className="bg-white border border-slate-200 rounded-xl p-5 text-left hover:border-slate-300 transition-colors flex flex-col justify-between gap-3"
+                  className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-5 text-left hover:border-[#93C5FD] dark:hover:border-[#3B82F6] transition-colors flex flex-col justify-between gap-3"
                 >
                   <div>
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
                       <span className="truncate">
                         {job.shortOrg} · {shortVerificationLabel(job.verificationStatus)}
                       </span>
-                      <span className="font-mono font-medium text-amber-700 tabular-nums shrink-0">
+                      <span className="font-mono font-semibold text-[#B45309] dark:text-[#FBBF24] tabular-nums shrink-0">
                         {res.daysLeft}d left
                       </span>
                     </div>
-                    <h3 className="text-sm font-semibold text-slate-900 mt-1.5 leading-snug">
+                    <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-1.5 leading-snug">
                       {job.title}
                     </h3>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-slate-600 pt-3 border-t border-slate-100 tabular-nums">
+                  <div className="flex items-center justify-between text-xs text-[#475569] dark:text-[#CBD5E1] pt-3 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
                     <span>{formatVacancies(job.vacancies)}</span>
                     <span>{formatFee(res.applicableFee)}</span>
                   </div>
@@ -484,10 +605,10 @@ export function DashboardView({
         </section>
       )}
 
-      {/* Recently Published (IST) */}
+      {/* Recently Listed Reference Notices */}
       {recentlyPublished.length > 0 && verifiedHighlights.length === 0 && (
         <section className="space-y-3">
-          <h2 className="font-display text-lg font-semibold text-slate-900">
+          <h2 className="font-display text-lg font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
             Recently listed reference notices
           </h2>
           <div className="grid md:grid-cols-3 gap-4">
@@ -498,22 +619,28 @@ export function DashboardView({
                   key={job.id}
                   type="button"
                   onClick={() => onSelectJob(job.id)}
-                  className="bg-white border border-slate-200 rounded-xl p-5 text-left hover:border-slate-300 transition-colors flex flex-col justify-between gap-2.5"
+                  className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-5 text-left hover:border-[#93C5FD] dark:hover:border-[#3B82F6] transition-colors flex flex-col justify-between gap-2.5"
                 >
                   <div>
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
                       <span className="truncate">{job.shortOrg}</span>
-                      <span className="text-amber-700 shrink-0">
+                      <span className="text-[#B45309] dark:text-[#FBBF24] shrink-0">
                         {shortVerificationLabel(job.verificationStatus)}
                       </span>
                     </div>
-                    <h3 className="text-sm font-semibold text-slate-900 mt-1 leading-snug">
+                    <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-1 leading-snug">
                       {job.title}
                     </h3>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-slate-500 pt-2.5 border-t border-slate-100 tabular-nums">
+                  <div className="flex items-center justify-between text-xs text-[#64748B] dark:text-[#94A3B8] pt-2.5 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
                     <span>{job.publicationDate ? formatIndianDate(job.publicationDate) : '—'}</span>
-                    <span>{res?.status === 'eligible' ? 'Match' : res?.status === 'manual_verification' ? 'Manual verify' : 'Not eligible'}</span>
+                    <span>
+                      {res?.status === 'eligible'
+                        ? 'Eligible'
+                        : res?.status === 'manual_verification'
+                        ? 'Manual verify'
+                        : 'Not eligible'}
+                    </span>
                   </div>
                 </button>
               );
@@ -522,10 +649,14 @@ export function DashboardView({
         </section>
       )}
 
-      {/* Search, Segmented Filters & Table */}
+      {/* Job Discovery Search, Filters & Results */}
       <section className="space-y-4">
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto max-w-full">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div
+            className="flex items-center gap-1 p-1 bg-[#E2E8F0]/70 dark:bg-[#18253D] rounded-xl overflow-x-auto max-w-full"
+            role="group"
+            aria-label="Filter by eligibility match"
+          >
             {(
               [
                 ['all', 'All'],
@@ -539,11 +670,15 @@ export function DashboardView({
               <button
                 key={key}
                 type="button"
-                onClick={() => setFilter(key)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors min-h-[32px] ${
+                aria-pressed={filter === key}
+                onClick={() => {
+                  setFilter(key);
+                  setPage(1);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors min-h-[34px] ${
                   filter === key
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-[#18253D] text-[#142D4E] dark:text-[#F1F5F9] shadow-sm'
+                    : 'text-[#475569] dark:text-[#CBD5E1] hover:text-[#142D4E] dark:hover:text-[#F1F5F9]'
                 }`}
               >
                 {label}
@@ -551,65 +686,159 @@ export function DashboardView({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative flex-1 min-w-[180px] sm:w-60">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search exam, body, state..."
-                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm placeholder:text-slate-400 min-h-[40px]"
-              />
-            </div>
-
-            <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value as RecruitmentCategory | 'All')}
-              aria-label="Filter by recruitment category"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 max-w-[220px] min-h-[40px]"
-            >
-              <option value="All">All categories (23)</option>
-              {RECRUITMENT_CATEGORIES.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={verificationFilter}
-              onChange={(e) => setVerificationFilter(e.target.value as VerificationFilter)}
-              aria-label="Filter by verification status"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 min-h-[40px]"
-            >
-              <option value="active_all">Open / Active</option>
-              <option value="verified">Verified Official</option>
-              <option value="pending">Pending Verification</option>
-              <option value="sample">Sample / Demo</option>
-              <option value="closed">Expired / Closed ({stats.closedCount})</option>
-            </select>
-
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as SortOption)}
-              aria-label="Sort exams"
-              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 min-h-[40px]"
-            >
-              <option value="deadline">Sort: Deadline</option>
-              <option value="status">Sort: Eligibility</option>
-              <option value="vacancies">Sort: Vacancies</option>
-            </select>
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs text-[#64748B] dark:text-[#94A3B8] tabular-nums whitespace-nowrap">
+              {filteredJobs.length} result{filteredJobs.length === 1 ? '' : 's'}
+            </span>
+            {hasActiveFilters && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={resetAllFilters}
+                leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+              >
+                Clear filters
+              </Button>
+            )}
           </div>
         </div>
 
+        {/* Multi-filter Toolbar */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5">
+          <SearchInput
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            onClear={() => {
+              setSearch('');
+              setPage(1);
+            }}
+            placeholder="Search title, body, advt..."
+            aria-label="Search notifications"
+            className="sm:col-span-2 xl:col-span-2"
+          />
+
+          <Select
+            value={educationFilter}
+            onChange={(e) => {
+              setEducationFilter(e.target.value as Exclude<EducationLevel, ''> | 'All');
+              setPage(1);
+            }}
+            aria-label="Filter by minimum qualification"
+          >
+            <option value="All">All qualifications</option>
+            {EDUCATION_LEVELS.map((lvl) => (
+              <option key={lvl} value={lvl}>
+                {lvl}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            value={stateFilter}
+            onChange={(e) => {
+              setStateFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by state or jurisdiction"
+          >
+            <option value="All">All states / scope</option>
+            {availableStates.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            value={orgFilter}
+            onChange={(e) => {
+              setOrgFilter(e.target.value);
+              setPage(1);
+            }}
+            aria-label="Filter by organization"
+          >
+            <option value="All">All organizations</option>
+            {availableOrgs.map((org) => (
+              <option key={org} value={org}>
+                {org}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value as RecruitmentCategory | 'All');
+              setPage(1);
+            }}
+            aria-label="Filter by recruitment category"
+          >
+            <option value="All">All categories</option>
+            {RECRUITMENT_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </Select>
+
+          <div className="flex gap-2">
+            <Select
+              value={deadlineFilter}
+              onChange={(e) => {
+                setDeadlineFilter(e.target.value as DeadlineFilter);
+                setPage(1);
+              }}
+              aria-label="Filter by deadline window"
+              className="flex-1 min-w-0"
+            >
+              <option value="all">Any deadline</option>
+              <option value="7d">Next 7d</option>
+              <option value="14d">Next 14d</option>
+              <option value="30d">Next 30d</option>
+            </Select>
+          </div>
+        </div>
+
+        {/* Status & Sort row */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Select
+            value={verificationFilter}
+            onChange={(e) => {
+              setVerificationFilter(e.target.value as VerificationFilter);
+              setPage(1);
+            }}
+            aria-label="Filter by verification status"
+            className="w-auto min-w-[180px]"
+          >
+            <option value="active_all">Status: Open / Active</option>
+            <option value="verified">Verified Official</option>
+            <option value="pending">Pending Verification</option>
+            <option value="sample">Sample / Demo</option>
+            <option value="closed">Expired / Closed ({stats.closedCount})</option>
+          </Select>
+
+          <Select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as SortOption)}
+            aria-label="Sort exams"
+            className="w-auto min-w-[165px]"
+          >
+            <option value="deadline">Sort: Deadline</option>
+            <option value="status">Sort: Eligibility</option>
+            <option value="vacancies">Sort: Vacancies</option>
+          </Select>
+        </div>
+
         {/* Desktop Table */}
-        <div className="hidden md:block bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="hidden md:block bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
-                  <th className="py-3 px-5">Notification & Conducting Body</th>
+                <tr className="border-b border-[#E2E8F0] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#111B2E] text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+                  <th className="py-3 px-5">Notification &amp; Conducting Body</th>
                   <th className="py-3 px-4">Eligibility</th>
                   <th className="py-3 px-4">Age Fit</th>
                   <th className="py-3 px-4 text-right">Vacancies</th>
@@ -618,32 +847,44 @@ export function DashboardView({
                   <th className="py-3 px-4 text-center">Track</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {filteredJobs.map((job) => {
+              <tbody className="divide-y divide-[#E2E8F0]/70 dark:divide-[#334155] text-sm">
+                {pageJobs.map((job) => {
                   const res = resultsMap[job.id];
                   const rec = trackedMap[job.id];
                   const isSaved = Boolean(rec && rec.stage !== 'none');
                   return (
                     <tr
                       key={job.id}
-                      className="hover:bg-slate-50/80 transition-colors cursor-pointer"
+                      tabIndex={0}
+                      className="hover:bg-[#F8FAFC] dark:hover:bg-[#1E2F4B]/60 focus-visible:bg-[#EFF6FF]/60 dark:focus-visible:bg-[#1E2F4B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#2563EB] dark:focus-visible:ring-[#60A5FA] transition-colors cursor-pointer"
                       onClick={() => onSelectJob(job.id)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectJob(job.id);
+                        }
+                      }}
                     >
                       <td className="py-3.5 px-5 max-w-sm">
-                        <div className="font-medium text-slate-900 leading-snug">{job.title}</div>
-                        <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <div className="font-medium text-[#0F172A] dark:text-[#F1F5F9] leading-snug">
+                          {job.title}
+                        </div>
+                        <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span>{job.shortOrg}</span>
                           <span aria-hidden="true">·</span>
                           <span>{job.minEducation}</span>
                           <span aria-hidden="true">·</span>
+                          <span>{job.state}</span>
+                          <span aria-hidden="true">·</span>
                           <span
                             className={
                               job.verificationStatus === 'Verified Official Notification'
-                                ? 'text-emerald-700 font-medium'
+                                ? 'text-[#15803D] dark:text-[#4ADE80] font-medium'
                                 : job.verificationStatus === 'Expired' ||
                                   job.verificationStatus === 'Cancelled'
-                                ? 'text-slate-400'
-                                : 'text-amber-700'
+                                ? 'text-[#64748B] dark:text-[#94A3B8]'
+                                : 'text-[#B45309] dark:text-[#FBBF24]'
                             }
                           >
                             {shortVerificationLabel(job.verificationStatus)}
@@ -652,46 +893,37 @@ export function DashboardView({
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         {res.status === 'eligible' ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Eligible
-                          </span>
+                          <StatusLabel tone="success">Eligible</StatusLabel>
                         ) : res.status === 'manual_verification' ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
-                            <Clock className="w-3.5 h-3.5" />
-                            Manual verify
-                          </span>
+                          <StatusLabel tone="warning">Manual verify</StatusLabel>
                         ) : (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700">
-                            <XCircle className="w-3.5 h-3.5" />
-                            Not eligible
-                          </span>
+                          <StatusLabel tone="error">Not eligible</StatusLabel>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap font-mono text-xs text-slate-700 tabular-nums">
+                      <td className="py-3.5 px-4 whitespace-nowrap font-mono text-xs text-[#334155] dark:text-[#CBD5E1] tabular-nums">
                         {res.ageAtCutoffYears !== null && res.effectiveMaxAge !== null
                           ? `${res.ageAtCutoffYears} / ${res.effectiveMaxAge}y`
                           : res.effectiveMaxAge !== null
                           ? `≤ ${res.effectiveMaxAge}y`
                           : 'Check PDF'}
                       </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap text-right font-mono text-xs text-slate-800 tabular-nums">
+                      <td className="py-3.5 px-4 whitespace-nowrap text-right font-mono text-xs text-[#0F172A] dark:text-[#E2E8F0] tabular-nums">
                         {formatVacancies(job.vacancies)}
                       </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap text-right font-mono text-xs text-slate-800 tabular-nums">
+                      <td className="py-3.5 px-4 whitespace-nowrap text-right font-mono text-xs text-[#0F172A] dark:text-[#E2E8F0] tabular-nums">
                         {formatFee(res.applicableFee)}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap text-right tabular-nums">
-                        <div className="text-xs text-slate-900 font-medium">
+                        <div className="text-xs text-[#0F172A] dark:text-[#F1F5F9] font-medium">
                           {formatIndianDate(job.applicationEndDate)}
                         </div>
                         <div
                           className={`text-[11px] mt-0.5 ${
                             res.isClosed
-                              ? 'text-slate-400'
+                              ? 'text-[#64748B] dark:text-[#94A3B8]'
                               : res.isClosingSoon
-                              ? 'text-amber-700 font-medium'
-                              : 'text-slate-500'
+                              ? 'text-[#B45309] dark:text-[#FBBF24] font-medium'
+                              : 'text-[#64748B] dark:text-[#94A3B8]'
                           }`}
                         >
                           {res.isClosed ? 'Closed' : `${res.daysLeft} days left`}
@@ -707,10 +939,10 @@ export function DashboardView({
                         <button
                           type="button"
                           aria-label={isSaved ? 'Remove from tracked' : 'Save job'}
-                          className={`p-2 rounded-lg transition-colors min-h-[36px] min-w-[36px] inline-flex items-center justify-center ${
+                          className={`p-2 rounded-lg transition-colors min-h-[38px] min-w-[38px] inline-flex items-center justify-center ${
                             isSaved
-                              ? 'text-blue-700 bg-blue-50 hover:bg-blue-100'
-                              : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                              ? 'text-[#2563EB] dark:text-[#93C5FD] bg-[#EFF6FF] dark:bg-[#2563EB]/20 hover:bg-[#DBEAFE] dark:hover:bg-[#2563EB]/30'
+                              : 'text-[#64748B] dark:text-[#94A3B8] hover:text-[#142D4E] dark:hover:text-[#F1F5F9] hover:bg-[#F1F5F9] dark:hover:bg-[#1E2F4B]'
                           }`}
                         >
                           {isSaved ? (
@@ -726,20 +958,15 @@ export function DashboardView({
                 {filteredJobs.length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-12 px-5 text-center">
-                      <p className="text-sm font-medium text-slate-800">
+                      <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
                         No notifications match the current filters.
                       </p>
                       <button
                         type="button"
-                        onClick={() => {
-                          setFilter('all');
-                          setCategory('All');
-                          setVerificationFilter('active_all');
-                          setSearch('');
-                        }}
-                        className="mt-3 text-sm font-medium text-blue-700 hover:underline"
+                        onClick={resetAllFilters}
+                        className="mt-3 text-sm font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
                       >
-                        Reset filters
+                        Clear all filters
                       </button>
                     </td>
                   </tr>
@@ -751,35 +978,37 @@ export function DashboardView({
 
         {/* Mobile Cards */}
         <div className="md:hidden space-y-3">
-          {filteredJobs.map((job) => {
+          {pageJobs.map((job) => {
             const res = resultsMap[job.id];
             const rec = trackedMap[job.id];
             const isSaved = Boolean(rec && rec.stage !== 'none');
             return (
               <div
                 key={job.id}
-                onClick={() => onSelectJob(job.id)}
-                className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 active:bg-slate-50"
+                className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-4 space-y-3"
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs text-slate-500">
-                      {job.shortOrg} · {job.minEducation} ·{' '}
+                  <button
+                    type="button"
+                    onClick={() => onSelectJob(job.id)}
+                    className="min-w-0 flex-1 text-left rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] dark:focus-visible:ring-[#60A5FA]"
+                  >
+                    <div className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                      {job.shortOrg} · {job.minEducation} · {job.state} ·{' '}
                       {shortVerificationLabel(job.verificationStatus)}
                     </div>
-                    <h3 className="text-sm font-semibold text-slate-900 mt-0.5 leading-snug">
+                    <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-0.5 leading-snug hover:text-[#2563EB] dark:hover:text-[#60A5FA] transition-colors">
                       {job.title}
                     </h3>
-                  </div>
+                  </button>
                   <button
                     type="button"
                     aria-label={isSaved ? 'Remove from tracked' : 'Save job'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSave(job.id);
-                    }}
-                    className={`p-2 rounded-lg shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center ${
-                      isSaved ? 'text-blue-700 bg-blue-50' : 'text-slate-400'
+                    onClick={() => onToggleSave(job.id)}
+                    className={`p-2 rounded-lg shrink-0 min-h-[42px] min-w-[42px] flex items-center justify-center transition-colors ${
+                      isSaved
+                        ? 'text-[#2563EB] dark:text-[#93C5FD] bg-[#EFF6FF] dark:bg-[#2563EB]/20 hover:bg-[#DBEAFE] dark:hover:bg-[#2563EB]/30'
+                        : 'text-[#64748B] dark:text-[#94A3B8] hover:bg-[#F1F5F9] dark:hover:bg-[#1E2F4B]'
                     }`}
                   >
                     {isSaved ? (
@@ -790,31 +1019,33 @@ export function DashboardView({
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-slate-100 tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2.5 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
                   {res.status === 'eligible' ? (
-                    <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                    <span className="inline-flex items-center gap-1 font-medium text-[#15803D] dark:text-[#4ADE80]">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       Eligible
                     </span>
                   ) : res.status === 'manual_verification' ? (
-                    <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                    <span className="inline-flex items-center gap-1 font-medium text-[#B45309] dark:text-[#FBBF24]">
                       <Clock className="w-3.5 h-3.5" />
                       Manual verify
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 font-medium text-red-700">
+                    <span className="inline-flex items-center gap-1 font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
                       <XCircle className="w-3.5 h-3.5" />
                       Not eligible
                     </span>
                   )}
-                  <span className="text-slate-600">{formatVacancies(job.vacancies)}</span>
+                  <span className="text-[#475569] dark:text-[#CBD5E1]">
+                    {formatVacancies(job.vacancies)}
+                  </span>
                   <span
                     className={
                       res.isClosed
-                        ? 'text-slate-400'
+                        ? 'text-[#64748B] dark:text-[#94A3B8]'
                         : res.isClosingSoon
-                        ? 'text-amber-700 font-medium'
-                        : 'text-slate-600'
+                        ? 'text-[#B45309] dark:text-[#FBBF24] font-medium'
+                        : 'text-[#475569] dark:text-[#CBD5E1]'
                     }
                   >
                     {res.isClosed ? 'Closed' : `${res.daysLeft}d left (IST)`}
@@ -825,23 +1056,25 @@ export function DashboardView({
           })}
 
           {filteredJobs.length === 0 && (
-            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
-              <p className="text-sm text-slate-700">No notifications match your filters.</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setFilter('all');
-                  setCategory('All');
-                  setVerificationFilter('active_all');
-                  setSearch('');
-                }}
-                className="mt-2 text-sm font-medium text-blue-700 hover:underline"
-              >
-                Reset filters
-              </button>
-            </div>
+            <EmptyState
+              icon={<Info className="w-5 h-5" />}
+              title="No matching notifications"
+              description="Try clearing a filter or broadening your qualification, state, or deadline range."
+              action={
+                <Button variant="secondary" size="sm" onClick={resetAllFilters}>
+                  Clear all filters
+                </Button>
+              }
+            />
           )}
         </div>
+
+        <Pagination
+          page={safePage}
+          totalPages={totalPages}
+          totalItems={filteredJobs.length}
+          onPageChange={setPage}
+        />
       </section>
     </div>
   );

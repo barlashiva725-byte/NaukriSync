@@ -1,19 +1,76 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-navy: #142D4E;
+  --color-navy-hover: #0F233D;
+  --color-trust-blue: #2563EB;
+  --color-trust-blue-hover: #1D4ED8;
+  --color-soft-blue: #EFF6FF;
+  --color-teal-accent: #0F766E;
+  --color-soft-teal: #F0FDFA;
 }
 
 :root {
   color-scheme: light;
+  --sp-bg: #F8FAFC;
+  --sp-surface: #FFFFFF;
+  --sp-surface-muted: #F1F5F9;
+  --sp-border: #E2E8F0;
+  --sp-border-strong: #CBD5E1;
+  --sp-text: #0F172A;
+  --sp-text-secondary: #475569;
+  --sp-text-muted: #64748B;
+  --sp-navy: #142D4E;
+  --sp-blue: #2563EB;
+  --sp-blue-hover: #1D4ED8;
+  --sp-blue-soft: #EFF6FF;
+  --sp-teal: #0F766E;
+  --sp-teal-soft: #F0FDFA;
+  --sp-success: #15803D;
+  --sp-warning: #B45309;
+  --sp-error: #B91C1C;
+  --sp-info: #1D4ED8;
+  --sp-neutral: #64748B;
+}
+
+.dark {
+  color-scheme: dark;
+  --sp-bg: #111B2E;
+  --sp-surface: #18253D;
+  --sp-surface-muted: #1E2F4B;
+  --sp-border: #334155;
+  --sp-border-strong: #475569;
+  --sp-text: #F1F5F9;
+  --sp-text-secondary: #CBD5E1;
+  --sp-text-muted: #94A3B8;
+  --sp-navy: #E2E8F0;
+  --sp-blue: #2563EB;
+  --sp-blue-hover: #1D4ED8;
+  --sp-blue-soft: rgba(59, 130, 246, 0.16);
+  --sp-teal: #2DD4BF;
+  --sp-teal-soft: rgba(20, 184, 166, 0.16);
+  --sp-success: #4ADE80;
+  --sp-warning: #FBBF24;
+  --sp-error: #FCA5A5;
+  --sp-info: #60A5FA;
+  --sp-neutral: #94A3B8;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    background-color: var(--sp-bg);
+    color: var(--sp-text);
+  }
+
+  body {
+    overflow-x: clip;
   }
 
   h1, h2, h3, .font-display {
@@ -25,9 +82,34 @@
   }
 
   :focus-visible {
-    outline: 2px solid #1d4ed8;
+    outline: 2px solid #2563EB;
     outline-offset: 2px;
   }
+
+  .dark :focus-visible {
+    outline-color: #60A5FA;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+@keyframes sp-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sp-animate-in {
+  animation: sp-fade-in 0.18s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {

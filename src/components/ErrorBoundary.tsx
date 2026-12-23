@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { BrandLogo } from './ui/BrandLogo';
 
 interface Props {
   children: ReactNode;
@@ -41,21 +42,24 @@ export class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-[#F6F7F9] flex items-center justify-center p-6">
-          <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-8">
-            <div className="w-10 h-10 rounded-lg bg-red-50 text-red-700 flex items-center justify-center mb-4">
+        <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#111B2E] flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-2xl p-8 space-y-5">
+            <BrandLogo size="sm" />
+            <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 text-[#B91C1C] dark:text-[#FCA5A5] flex items-center justify-center">
               <AlertTriangle className="w-5 h-5" />
             </div>
-            <h1 className="text-xl font-semibold text-slate-900 mb-2">
-              Something went wrong
-            </h1>
-            <p className="text-sm text-slate-600 mb-6 break-words">
-              {this.state.message}
-            </p>
+            <div className="space-y-1.5">
+              <h1 className="font-display text-xl font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
+                Something went wrong
+              </h1>
+              <p className="text-sm text-[#475569] dark:text-[#CBD5E1] break-words leading-relaxed">
+                {this.state.message}
+              </p>
+            </div>
             <button
               type="button"
               onClick={this.handleReload}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors"
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white bg-[#2563EB] rounded-lg hover:bg-[#1D4ED8] transition-colors min-h-[42px]"
             >
               <RotateCcw className="w-4 h-4" />
               Reload application

@@ -12,7 +12,7 @@
 import express, { type Express } from 'express';
 import { createDiscoveryHttpHandler, createHealthHandler } from './cloudRunHandler';
 import type { FcmNotificationDispatcher } from './fcmDelivery';
-import type { ScannerRepository } from './scannerConfig';
+import type { DailyUserAlert, ScannerRepository } from './scannerConfig';
 import type { PipelineSummary } from './scannerService';
 import { resolvePipelineSources } from './sourceRegistry';
 
@@ -20,7 +20,11 @@ export interface CloudRunServerConfig {
   repository: ScannerRepository;
   verifyBearerToken?: (token: string) => Promise<boolean> | boolean;
   fcmDispatcher?: FcmNotificationDispatcher;
-  onAlertsPersisted?: (summary: PipelineSummary, dispatcher: FcmNotificationDispatcher) => Promise<void> | void;
+  onAlertsPersisted?: (
+    createdAlerts: DailyUserAlert[],
+    summary: PipelineSummary,
+    dispatcher: FcmNotificationDispatcher
+  ) => Promise<void> | void;
   fetchFn?: typeof fetch;
   port?: number;
 }
@@ -38,15 +42,19 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       repository: config.repository,
       verifyBearerToken: config.verifyBearerToken,
       fetchFn: config.fetchFn,
-      getSources: async () => {
+      getSources: async ({ onlyAutomatable }) => {
         const { sources } = await resolvePipelineSources(config.repository, {
-          onlyAutomatable: true,
+          onlyAutomatable,
         });
         return sources;
       },
-      onRunComplete: async (summary) => {
-        if (config.fcmDispatcher && summary.alertsCreated > 0 && config.onAlertsPersisted) {
-          await config.onAlertsPersisted(summary, config.fcmDispatcher);
+      onAlertsPersisted: async (createdAlerts, summary) => {
+        if (config.fcmDispatcher && createdAlerts.length > 0) {
+          if (config.onAlertsPersisted) {
+            await config.onAlertsPersisted(createdAlerts, summary, config.fcmDispatcher);
+          } else {
+            await config.fcmDispatcher.dispatchAlerts(createdAlerts);
+          }
         }
       },
     })

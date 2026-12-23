@@ -10,13 +10,13 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 // Pass explicit firestoreDatabaseId provisioned by AI Studio.
-// Force long polling with a 20s hanging-GET timeout to avoid WebChannel stalls
-// and prematurely closed proxy connections in sandboxed/iframe previews.
+// Use auto-detected long polling so healthy connections use fast WebChannel
+// streaming while restrictive proxies still fall back cleanly without hanging.
 export const db = initializeFirestore(
   app,
   {
-    experimentalForceLongPolling: true,
-    experimentalLongPollingOptions: { timeoutSeconds: 20 },
+    experimentalAutoDetectLongPolling: true,
+    experimentalLongPollingOptions: { timeoutSeconds: 25 },
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -82,7 +82,9 @@ export async function testConnection(): Promise<boolean> {
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.error(
+        'Could not reach Cloud Firestore (client is offline). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.'
+      );
       return false;
     }
     // Permission denied on nonexistent test/connection doc is expected and confirms server reachability

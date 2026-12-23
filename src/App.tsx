@@ -4,11 +4,14 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Loader2 } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { AuthView } from './components/AuthView';
+import { LandingView } from './components/LandingView';
+import { AuthView, type AuthMode } from './components/AuthView';
 import { AppShell } from './components/AppShell';
+import { ErrorBanner, Toast } from './components/ui';
 import { DashboardView } from './components/DashboardView';
 import { ProfileView } from './components/ProfileView';
 import { TrackerView } from './components/TrackerView';
@@ -48,12 +51,23 @@ import type {
 } from './types';
 
 function extractErrorMessage(error: unknown): string {
+  const formatMsg = (raw: string): string => {
+    const lower = raw.toLowerCase();
+    if (
+      lower.includes('client is offline') ||
+      lower.includes('could not reach cloud firestore') ||
+      lower.includes('backend didn\'t respond')
+    ) {
+      return 'Could not reach Cloud Firestore right now. Check your internet connection, VPN, or browser extensions blocking firestore.googleapis.com, then click Retry sync.';
+    }
+    return raw;
+  };
   if (error instanceof Error) {
     try {
       const parsed = JSON.parse(error.message);
-      if (parsed && typeof parsed.error === 'string') return parsed.error;
+      if (parsed && typeof parsed.error === 'string') return formatMsg(parsed.error);
     } catch {
-      return error.message;
+      return formatMsg(error.message);
     }
   }
   return 'Unable to sync with Cloud Firestore right now.';
@@ -213,18 +227,23 @@ function AuthenticatedWorkspace() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleSaveProfile = async (next: StudentProfile, successMessage?: string) => {
-    if (!uid) return;
+  const handleSaveProfile = async (
+    next: StudentProfile,
+    successMessage?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!uid) return { ok: false, error: 'You must be signed in to save your profile.' };
     setSaving(true);
     setSyncError(null);
     try {
       await updateUserProfile(uid, next);
       setProfile({ ...next, updatedAt: new Date().toISOString() });
       showToast(successMessage ?? 'Profile saved to Cloud Firestore.');
+      return { ok: true };
     } catch (error) {
       const msg = extractErrorMessage(error);
       setSyncError(msg);
       showToast(msg);
+      return { ok: false, error: msg };
     } finally {
       setSaving(false);
     }
@@ -341,8 +360,11 @@ function AuthenticatedWorkspace() {
     }
   };
 
-  const handleCreateAdminJob = async (job: JobNotification, actionNote: string) => {
-    if (!uid) return;
+  const handleCreateAdminJob = async (
+    job: JobNotification,
+    actionNote: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!uid) return { ok: false, error: 'You must be signed in as an admin.' };
     setSaving(true);
     try {
       const created = await createAdminJob(job, { uid, email: userEmail }, actionNote);
@@ -351,8 +373,11 @@ function AuthenticatedWorkspace() {
         setFirestoreJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)]);
       }
       showToast('Recruitment notification created.');
+      return { ok: true };
     } catch (error) {
-      showToast(extractErrorMessage(error));
+      const msg = extractErrorMessage(error);
+      showToast(msg);
+      return { ok: false, error: msg };
     } finally {
       setSaving(false);
     }
@@ -363,8 +388,8 @@ function AuthenticatedWorkspace() {
     existing: JobNotification,
     action: JobVerificationHistoryEntry['action'],
     actionNote: string
-  ) => {
-    if (!uid) return;
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!uid) return { ok: false, error: 'You must be signed in as an admin.' };
     setSaving(true);
     try {
       const updated = await updateAdminJob(
@@ -380,14 +405,19 @@ function AuthenticatedWorkspace() {
         return updated.isPublished ? [updated, ...rest] : rest;
       });
       showToast('Notification updated.');
+      return { ok: true };
     } catch (error) {
-      showToast(extractErrorMessage(error));
+      const msg = extractErrorMessage(error);
+      showToast(msg);
+      return { ok: false, error: msg };
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDeleteAdminJob = async (jobId: string) => {
+  const handleDeleteAdminJob = async (
+    jobId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     setSaving(true);
     try {
       await deleteAdminJob(jobId);
@@ -398,8 +428,11 @@ function AuthenticatedWorkspace() {
         setActiveRoute('admin');
       }
       showToast('Notification deleted.');
+      return { ok: true };
     } catch (error) {
-      showToast(extractErrorMessage(error));
+      const msg = extractErrorMessage(error);
+      showToast(msg);
+      return { ok: false, error: msg };
     } finally {
       setSaving(false);
     }
@@ -421,9 +454,9 @@ function AuthenticatedWorkspace() {
 
   if (loadingData) {
     return (
-      <div className="min-h-screen bg-[#F6F7F9] flex items-center justify-center p-6">
-        <div className="flex items-center gap-3 text-slate-600 text-sm">
-          <Loader2 className="w-5 h-5 animate-spin text-blue-700" />
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#111B2E] flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 text-[#475569] dark:text-[#CBD5E1] text-sm">
+          <Loader2 className="w-5 h-5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
           Loading your profile and notifications...
         </div>
       </div>
@@ -473,15 +506,16 @@ function AuthenticatedWorkspace() {
       }}
     >
       {syncError && (
-        <div
-          role="alert"
-          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
-        >
-          <span>Cloud sync issue: {syncError}</span>
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <ErrorBanner
+            tone="warning"
+            message={`Cloud sync issue: ${syncError}`}
+            className="flex-1 min-w-[240px]"
+          />
           <button
             type="button"
             onClick={() => setReloadNonce((n) => n + 1)}
-            className="text-xs font-semibold text-amber-900 underline hover:text-amber-700 whitespace-nowrap"
+            className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA] underline hover:opacity-80 whitespace-nowrap"
           >
             Retry sync
           </button>
@@ -547,6 +581,24 @@ function AuthenticatedWorkspace() {
         />
       )}
 
+      {activeRoute === 'job-detail' && (!selectedJob || !resultsMap[selectedJob.id]) && (
+        <div className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-2xl p-8 text-center max-w-lg mx-auto space-y-4">
+          <h1 className="font-display text-xl font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
+            Notification not found
+          </h1>
+          <p className="text-sm text-[#475569] dark:text-[#CBD5E1] leading-relaxed">
+            This recruitment notification may have been removed, unpublished, or is no longer available in your current view.
+          </p>
+          <button
+            type="button"
+            onClick={() => setActiveRoute(previousRoute)}
+            className="inline-flex items-center justify-center min-h-[42px] px-5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-medium transition-colors"
+          >
+            {backLabel}
+          </button>
+        </div>
+      )}
+
       {activeRoute === 'admin' && (
         <AdminView
           userUid={uid ?? ''}
@@ -567,42 +619,61 @@ function AuthenticatedWorkspace() {
         />
       )}
 
-      {toast && (
-        <div
-          role="status"
-          className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-2 bg-slate-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg max-w-md"
-        >
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>{toast}</span>
-        </div>
-      )}
+      {toast && <Toast message={toast} onDismiss={() => setToast(null)} />}
     </AppShell>
   );
 }
 
 function AppGate() {
   const { user, authReady } = useAuth();
+  const [unauthScreen, setUnauthScreen] = useState<'landing' | 'auth'>('landing');
+  const [authInitialMode, setAuthInitialMode] = useState<AuthMode>('login');
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F6F7F9] flex items-center justify-center p-6">
-        <div className="flex items-center gap-3 text-slate-600 text-sm">
-          <Loader2 className="w-5 h-5 animate-spin text-blue-700" />
-          Connecting to SarkariPath...
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-[#111B2E] flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 text-[#475569] dark:text-[#CBD5E1] text-sm">
+          <Loader2 className="w-5 h-5 animate-spin text-[#2563EB] dark:text-[#60A5FA]" />
+          Connecting to NaukriSync...
         </div>
       </div>
     );
   }
 
-  return user ? <AuthenticatedWorkspace /> : <AuthView />;
+  if (user) return <AuthenticatedWorkspace />;
+
+  if (unauthScreen === 'auth') {
+    return (
+      <AuthView
+        key={authInitialMode}
+        initialMode={authInitialMode}
+        onBackToLanding={() => setUnauthScreen('landing')}
+      />
+    );
+  }
+
+  return (
+    <LandingView
+      onGetStarted={() => {
+        setAuthInitialMode('register');
+        setUnauthScreen('auth');
+      }}
+      onSignIn={() => {
+        setAuthInitialMode('login');
+        setUnauthScreen('auth');
+      }}
+    />
+  );
 }
 
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <AppGate />
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppGate />
+        </AuthProvider>
+      </ThemeProvider>
     </ErrorBoundary>
   );
 }

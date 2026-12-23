@@ -210,7 +210,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
   ) {
     this.userPageSize = Math.min(Math.max(options?.userPageSize ?? 200, 1), 500);
     this.maxUsersPerRun = Math.max(options?.maxUsersPerRun ?? 5_000, 1);
-    this.fallbackToStaticSources = options?.fallbackToStaticSources ?? true;
+    this.fallbackToStaticSources = options?.fallbackToStaticSources ?? false;
     this.onlyAutomatableFallback = options?.onlyAutomatableFallback ?? true;
   }
 
@@ -344,11 +344,13 @@ export class FirestoreScannerRepository implements ScannerRepository {
   }
 
   /**
-   * Atomically creates each notification document using `create()`, guaranteeing
-   * duplicate alert IDs are skipped and existing `read: true` states are preserved.
+   * Atomically creates each notification document using `create()`, returning
+   * only the alerts that were actually created (never duplicates or existing read alerts).
    */
-  async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
-    let saved = 0;
+  async saveUserAlertsWithCreated(
+    alerts: DailyUserAlert[]
+  ): Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }> {
+    const createdAlerts: DailyUserAlert[] = [];
     const nowTs = this.timestamps.now();
 
     for (const alert of alerts) {
@@ -368,13 +370,22 @@ export class FirestoreScannerRepository implements ScannerRepository {
           createdAt: nowTs,
           updatedAt: nowTs,
         });
-        saved++;
+        createdAlerts.push(alert);
       } catch (err) {
         if (!isAlreadyExistsError(err)) throw err;
       }
     }
 
-    return saved;
+    return { savedCount: createdAlerts.length, createdAlerts };
+  }
+
+  /**
+   * Atomically creates each notification document using `create()`, guaranteeing
+   * duplicate alert IDs are skipped and existing `read: true` states are preserved.
+   */
+  async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
+    const { savedCount } = await this.saveUserAlertsWithCreated(alerts);
+    return savedCount;
   }
 
   async listUserAlerts(userId: string, maxItems = 50): Promise<DailyUserAlert[]> {

@@ -13,19 +13,20 @@
  */
 
 import type { Request, Response } from 'express';
-import type { ScannerRepository, ScanSourceRecord } from './scannerConfig';
+import type { DailyUserAlert, ScannerRepository, ScanSourceRecord } from './scannerConfig';
 import { getOfficialScanSources } from './sourceRegistry';
 import { runDiscoveryPipeline, type PipelineSummary } from './scannerService';
 
 export interface DiscoveryHandlerConfig {
   repository: ScannerRepository;
-  getSources?: () => Promise<ScanSourceRecord[]> | ScanSourceRecord[];
+  getSources?: (options: { onlyAutomatable: boolean }) => Promise<ScanSourceRecord[]> | ScanSourceRecord[];
   /**
    * Required caller authentication check. Typically verifies the Google OIDC
    * ID token sent by Cloud Scheduler (`Authorization: Bearer <token>`).
    */
   verifyBearerToken?: (token: string) => Promise<boolean> | boolean;
   fetchFn?: typeof fetch;
+  onAlertsPersisted?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
   onRunComplete?: (summary: PipelineSummary) => Promise<void> | void;
 }
 
@@ -91,13 +92,14 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       const onlyAutomatable = body.onlyAutomatable === true;
 
       const sources = config.getSources
-        ? await config.getSources()
+        ? await config.getSources({ onlyAutomatable })
         : getOfficialScanSources({ onlyAutomatable });
 
       const summary = await runDiscoveryPipeline(sources, config.repository, {
         fetchFn: config.fetchFn,
         enableGeminiExtraction,
         enablePdfExtraction,
+        onAlertsSaved: config.onAlertsPersisted,
       });
 
       if (config.onRunComplete) {
