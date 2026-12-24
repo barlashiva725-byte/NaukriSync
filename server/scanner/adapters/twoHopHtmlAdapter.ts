@@ -239,6 +239,12 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
           const detailText = stripSimpleHtml(detailRes.body).slice(0, 4_000);
 
           if (qualifyingPdfs.length === 0) {
+            if (allPdfs.length > 0) {
+              warnings.push(
+                `Excluded ${allPdfs.length} non-recruitment/procedural PDF(s) on ${item.officialUrl}.`
+              );
+              continue;
+            }
             enriched.push({
               ...item,
               officialPdfUrl: '',

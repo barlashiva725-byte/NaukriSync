@@ -30,7 +30,7 @@ export const SCANNER_CONFIG = {
     fcmTokensSubcollection: 'fcmTokens',
   },
   http: {
-    userAgent: 'SarkariPath-OfficialNoticeChecker/1.0 (+contact-email-required)',
+    userAgent: 'NaukriSync-OfficialNoticeChecker/1.0 (+contact-email-required)',
     timeoutMs: 15_000,
     maxRetries: 3,
     baseBackoffMs: 2_000,
@@ -122,6 +122,32 @@ export function getApprovedHostnamesForSource(sourceId: string): ReadonlySet<str
   return SOURCE_APPROVED_HOSTNAMES.get(sourceId) ?? new Set<string>();
 }
 
+export const MAX_PDF_PAGES_HARD_LIMIT = 40;
+export const DEFAULT_SOURCE_PDF_MAX_PAGES = 16;
+
+/**
+ * Controlled per-source PDF page extraction caps for long official advertisements.
+ * Never unlimited — always bounded by `MAX_PDF_PAGES_HARD_LIMIT`.
+ */
+export const SOURCE_PDF_MAX_PAGES: Readonly<Record<string, number>> = {
+  'src-upsc': 30,
+  'src-ssc': 30,
+  'src-rrb': 30,
+  'src-isro': 20,
+  'src-ibps': 25,
+  'src-sbi': 25,
+  'src-uppsc': 25,
+  'src-keralapsc': 20,
+  'src-drdo': 24,
+  'src-csir': 20,
+  'src-icar': 20,
+};
+
+export function getMaxPdfPagesForSource(sourceId: string): number {
+  const configured = SOURCE_PDF_MAX_PAGES[sourceId] ?? DEFAULT_SOURCE_PDF_MAX_PAGES;
+  return Math.max(1, Math.min(Math.floor(configured), MAX_PDF_PAGES_HARD_LIMIT));
+}
+
 export type CollectionMethod =
   | 'Official API'
   | 'RSS Feed'
@@ -161,16 +187,26 @@ export interface ScanRunRecord {
 
 export type FieldConfidence = 'high' | 'medium' | 'low';
 
+export type FieldUncertainty =
+  | 'verified_pattern'
+  | 'needs_review'
+  | 'ai_unverified'
+  | 'incomplete_extraction';
+
 export type FieldExtractionMethod =
   | 'official_feed'
   | 'deterministic_rule'
   | 'gemini_assisted';
 
 export interface FieldEvidence<T> {
+  fieldName?: string;
   value: T;
   sourceUrl: string;
   snippet: string;
+  pageNumber?: number;
+  location?: string;
   confidence: FieldConfidence;
+  uncertainty?: FieldUncertainty;
   extractionMethod: FieldExtractionMethod;
 }
 
@@ -179,7 +215,100 @@ export type NoticeKind =
   | 'corrigendum'
   | 'deadline_extension'
   | 'vacancy_revision'
-  | 'cancellation';
+  | 'cancellation'
+  | 'post_application_notice';
+
+export interface PdfCoverageSummary {
+  totalPages: number;
+  pagesExtracted: number;
+  extractedPageNumbers: number[];
+  isComplete: boolean;
+  truncated: boolean;
+  selectionStrategy?: PdfPageSelectionStrategy;
+  tocDetected?: boolean;
+  printedPageOffset?: number | null;
+  offsetCalibrationReason?: string;
+  pageSelectionReasons?: PdfPageSelectionReason[];
+}
+
+export type PdfPageSelectionStrategy =
+  | 'full_document'
+  | 'toc_guided'
+  | 'heading_guided'
+  | 'priority_explicit'
+  | 'balanced_head_tail'
+  | 'sequential_tiny_cap';
+
+export interface PdfPageSelectionReason {
+  pageNumber: number;
+  reason: string;
+  section?: string;
+}
+
+export type AmendmentType =
+  | 'corrigendum'
+  | 'revised_advertisement'
+  | 'deadline_extension'
+  | 'vacancy_revision'
+  | 'cancellation'
+  | 'other_amendment';
+
+export type ParentLinkStatus =
+  | 'linked_exact_advt'
+  | 'linked_exact_cycle'
+  | 'linked_pdf_url'
+  | 'ambiguous_multiple_parents'
+  | 'unresolved_parent_pending';
+
+export interface AmendmentRecord {
+  amendmentId: string;
+  sourceId: string;
+  contentHash: string;
+  amendmentKey: string;
+  amendmentType: AmendmentType;
+  parentAdvtNumber: string;
+  recruitmentCycleId?: string;
+  rawRecruitmentCycleId?: string;
+  corrigendumIdentifier?: string;
+  title: string;
+  officialUrl: string;
+  officialPdfUrl: string;
+  amendmentPublicationDate?: string;
+  parentAdvertisementDate?: string;
+  previousApplicationStartDate?: string;
+  revisedApplicationStartDate?: string;
+  previousApplicationEndDate?: string;
+  revisedApplicationEndDate?: string;
+  previousVacancies?: number;
+  revisedVacancies?: number;
+  otherChangedFields: string[];
+  evidencePageNumber?: number;
+  evidenceSnippet: string;
+  confidence: FieldConfidence;
+  uncertainty: FieldUncertainty;
+  conflicts: string[];
+  linkStatus: ParentLinkStatus;
+  matchedJobId?: string;
+  candidateParentIds?: string[];
+  appliedToParent: boolean;
+  discoveredAt: string;
+}
+
+export interface OriginalJobSnapshot {
+  jobId: string;
+  sourceId: string;
+  advtNumber: string;
+  recruitmentCycleId?: string;
+  title: string;
+  originalListingTitle?: string;
+  applicationStartDate: string;
+  applicationEndDate: string;
+  vacancies: number | null;
+  officialUrl: string;
+  officialPdfUrl: string;
+  verificationStatus: DataVerificationStatus;
+  capturedAt: string;
+}
 
 export interface RawFeedItem {
   sourceId: string;
@@ -190,6 +319,7 @@ export interface RawFeedItem {
   summaryText?: string;
   rawContent?: string;
   advtNumberHint?: string;
+  recruitmentCycleIdHint?: string;
   structuredPayload?: Partial<JobNotification>;
   extractionSource: 'official_api' | 'rss_feed' | 'permitted_html';
 }
@@ -197,12 +327,16 @@ export interface RawFeedItem {
 export interface ExtractedNoticeCandidate {
   sourceId: string;
   advtNumber: string;
+  recruitmentCycleId?: string;
+  rawRecruitmentCycleId?: string;
   title: string;
   officialUrl: string;
   officialPdfUrl: string;
   contentHash: string;
+  stableIdentityKey?: string;
   isCorrigendum: boolean;
   noticeKind?: NoticeKind;
+  amendmentDetails?: Omit<AmendmentRecord, 'amendmentId' | 'linkStatus' | 'matchedJobId' | 'candidateParentIds' | 'appliedToParent' | 'discoveredAt'>;
   verificationStatus: DataVerificationStatus;
   publicationDate?: string;
   extractedJob?: Partial<JobNotification>;
@@ -210,6 +344,7 @@ export interface ExtractedNoticeCandidate {
   uncertainFields?: string[];
   verificationNotes?: string[];
   usedAiExtraction?: boolean;
+  pdfCoverage?: PdfCoverageSummary;
 }
 
 export type ReconciliationAction =
@@ -217,13 +352,19 @@ export type ReconciliationAction =
   | 'duplicate'
   | 'corrigendum_deadline_change'
   | 'corrigendum_cancellation'
-  | 'corrigendum_update';
+  | 'corrigendum_update'
+  | 'corrigendum_unresolved'
+  | 'corrigendum_ambiguous';
 
 export interface ReconciliationResult {
   action: ReconciliationAction;
   matchedJobId?: string;
+  candidateParentIds?: string[];
+  linkStatus?: ParentLinkStatus;
   reason: string;
   updatedFields?: Partial<JobNotification>;
+  conflicts?: string[];
+  isIdempotentRepeat?: boolean;
 }
 
 export interface JobChangeEvent {

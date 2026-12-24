@@ -108,3 +108,24 @@ export function getSourceCoverageSummary(sources: ScanSourceRecord[] = getOffici
     automatableSourceIds,
   };
 }
+
+export {
+  canSourceRunAutomatedDiscovery,
+  classifyUnknownSourceCandidate,
+  detectDuplicateSources,
+  getAllSourceIntelligence,
+  getSourceIntelligenceById,
+  getSourceIntelligenceSummary,
+  validateSourceIntelligenceEntry,
+  type DuplicateSourceFinding,
+  type NoticeFormat,
+  type PathPermissionCheck,
+  type RobotsObservationStatus,
+  type SourceConfidence,
+  type SourceIntelligenceClassification,
+  type SourceIntelligenceRecord,
+  type SourceIntelligenceSummary,
+  type SourceJurisdiction,
+  type SourceValidationResult,
+} from './sourceIntelligence';
+

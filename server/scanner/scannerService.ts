@@ -21,7 +21,7 @@
  * (see `server/scanner/DEPLOYMENT.md`).
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getTodayIST } from '../../src/utils/eligibility';
 import { createEmptyJobDraft, slugifyJobId } from '../../src/utils/jobValidation';
 import type { JobNotification, RecruitmentCategory } from '../../src/types';
@@ -34,19 +34,38 @@ import {
   type RobotsRules,
 } from './compliance';
 import {
+  buildAmendmentKey,
   createConcurrencyLimiter,
   extractStructuredNotice,
   extractWithGeminiIfConfigured,
+  normalizeAdvtNumber,
+  normalizeOfficialPdfUrl,
+  normalizeRecruitmentCycleId,
 } from './extractor';
+import type { FcmDeliveryReport, FcmNotificationDispatcher } from './fcmDelivery';
 import { resolveSourceAdapter, type AdapterExecutionContext } from './adapters';
-import { generateDailyUserAlerts, type AlertGenerationStats } from './matchingService';
+import {
+  generateDailyUserAlerts,
+  generateMatchRecords,
+  type AlertGenerationStats,
+  type MatchRecord,
+} from './matchingService';
+import {
+  classifyScannerError,
+  createSafeHttpFetch,
+  type ErrorClassification,
+} from './networkGuard';
 import { fetchAndExtractOfficialPdf } from './pdfExtractor';
 import {
   SCANNER_CONFIG,
   getApprovedHostnamesForSource,
+  getMaxPdfPagesForSource,
+  type AmendmentRecord,
   type DailyUserAlert,
   type ExtractedNoticeCandidate,
   type JobChangeEvent,
+  type OriginalJobSnapshot,
+  type PdfCoverageSummary,
   type RawFeedItem,
   type RegisteredUserRecord,
   type ScannerRepository,
@@ -59,17 +78,58 @@ import {
   verifyCandidateEvidence,
 } from './verifier';
 
+export { normalizeOfficialPdfUrl };
+
+/**
+ * Stable recruitment identity key independent of mutable display titles,
+ * tracking parameters, listing paths, revised deadlines, or revised vacancies.
+ *
+ * Precedence:
+ *   1. (sourceId, normalized advtNumber)
+ *   2. (sourceId, normalized officialPdfUrl)
+ *   3. (sourceId, normalized title, normalized officialUrl)
+ */
+export function computeStableIdentityKey(input: {
+  sourceId: string;
+  advtNumber?: string;
+  recruitmentCycleId?: string;
+  officialPdfUrl?: string;
+  officialUrl?: string;
+  title?: string;
+}): string {
+  const src = input.sourceId.trim().toLowerCase();
+  const normAdvt = normalizeAdvtNumber(input.advtNumber);
+  if (normAdvt) {
+    return `${src}|advt:${normAdvt}`;
+  }
+  const normCycle = normalizeRecruitmentCycleId(input.recruitmentCycleId).toLowerCase();
+  if (normCycle) {
+    return `${src}|cycle:${normCycle}`;
+  }
+  const normPdf = normalizeOfficialPdfUrl(input.officialPdfUrl || '');
+  if (normPdf) {
+    return `${src}|pdf:${normPdf}`;
+  }
+  const normTitle = (input.title ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const normUrl = normalizeOfficialPdfUrl(input.officialUrl || '');
+  return `${src}|url:${normUrl || 'none'}|title:${normTitle}`;
+}
+
 export function computeNoticeHash(input: {
   sourceId: string;
   advtNumber: string;
   title: string;
   officialUrl: string;
+  officialPdfUrl?: string;
 }): string {
+  const canonicalTarget = normalizeOfficialPdfUrl(input.officialPdfUrl || input.officialUrl);
+  const normAdvt = normalizeAdvtNumber(input.advtNumber);
   const normalized = [
     input.sourceId.trim().toLowerCase(),
-    input.advtNumber.trim().toLowerCase(),
-    input.title.trim().toLowerCase().replace(/\s+/g, ' '),
-    input.officialUrl.trim().toLowerCase(),
+    normAdvt || input.advtNumber.trim().toLowerCase(),
+    // Use stable identifier instead of mutable title whenever advtNumber is present
+    normAdvt ? '' : input.title.trim().toLowerCase().replace(/\s+/g, ' '),
+    canonicalTarget || input.officialUrl.trim().toLowerCase(),
   ].join('|');
   return createHash('sha256').update(normalized).digest('hex');
 }
@@ -89,6 +149,9 @@ export interface FetchWithRetryOptions {
   allowedHostnames?: ReadonlySet<string>;
   /** Optional compliance hook (robots.txt + per-destination-host rate limit) invoked before each request and redirect hop. */
   beforeRequest?: (url: string) => Promise<{ allowed: boolean; reason?: string }>;
+  /** Optional observability callbacks for retry/fetch tracking. */
+  onRetry?: () => void;
+  onFetchResult?: (ok: boolean, error?: ErrorClassification) => void;
 }
 
 async function fetchAndReadWithTimeout<T>(
@@ -99,6 +162,7 @@ async function fetchAndReadWithTimeout<T>(
 ): Promise<{ response: Response; body: T }> {
   const allowedHosts = options?.allowedHostnames;
   if (!isAllowedOfficialUrl(url, allowedHosts)) {
+    options?.onFetchResult?.(false, 'allowlist_blocked');
     throw new Error(`Blocked non-official or unsafe URL: ${url}`);
   }
 
@@ -126,7 +190,7 @@ async function fetchAndReadWithTimeout<T>(
         }
         const contactEmail = process.env.SCANNER_CONTACT_EMAIL?.trim();
         const userAgent = contactEmail
-          ? `SarkariPath-OfficialNoticeChecker/1.0 (+mailto:${contactEmail})`
+          ? `NaukriSync-OfficialNoticeChecker/1.0 (+mailto:${contactEmail})`
           : SCANNER_CONFIG.http.userAgent;
         response = await fetchFn(currentUrl, {
           signal: controller.signal,
@@ -178,6 +242,7 @@ async function fetchAndReadWithTimeout<T>(
       if (response.ok || response.status === 401 || response.status === 403 || response.status === 404) {
         // Read response body while the AbortController timer is STILL active!
         const body = await readBody(response);
+        options?.onFetchResult?.(response.ok, response.ok ? undefined : 'http_error');
         return { response, body };
       }
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
@@ -187,6 +252,7 @@ async function fetchAndReadWithTimeout<T>(
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.startsWith('Blocked ') || msg.includes('non-retryable') || msg.includes('maxResponseBytes')) {
+        options?.onFetchResult?.(false, classifyScannerError(msg));
         throw err;
       }
       lastError = err;
@@ -195,6 +261,7 @@ async function fetchAndReadWithTimeout<T>(
     }
 
     if (attempt < SCANNER_CONFIG.http.maxRetries) {
+      options?.onRetry?.();
       const delay = baseBackoffMs * 2 ** attempt;
       if (delay > 0) {
         await new Promise((resolve) => setTimeout(resolve, delay));
@@ -202,24 +269,56 @@ async function fetchAndReadWithTimeout<T>(
     }
   }
 
-  throw lastError instanceof Error ? lastError : new Error('Portal fetch failed after retries.');
+  const finalErr = lastError instanceof Error ? lastError : new Error('Portal fetch failed after retries.');
+  options?.onFetchResult?.(false, classifyScannerError(finalErr.message));
+  throw finalErr;
 }
 
 export async function fetchWithRetry(
   url: string,
-  fetchFn: typeof fetch = fetch,
+  fetchFn?: typeof fetch,
   options?: FetchWithRetryOptions
 ): Promise<Response> {
-  const { response } = await fetchAndReadWithTimeout(url, fetchFn, async (res) => res, options);
+  const effectiveFetch =
+    fetchFn ??
+    createSafeHttpFetch({
+      allowedHostnames: options?.allowedHostnames,
+      maxResponseBytes: options?.maxResponseBytes,
+      timeoutMs: SCANNER_CONFIG.http.timeoutMs,
+    });
+  const { response } = await fetchAndReadWithTimeout(url, effectiveFetch, async (res) => res, options);
   return response;
 }
 
 async function readResponseTextCapped(response: Response, maxBytes: number): Promise<string> {
-  const text = await response.text();
-  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-    throw new Error(`Response body exceeded ${maxBytes} bytes.`);
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`Response body exceeded maxResponseBytes (${maxBytes} bytes).`);
+    }
+    return text;
   }
-  return text;
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response body exceeded maxResponseBytes (${total} > ${maxBytes} bytes).`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
 }
 
 function mergeVerificationNotes(existingNote: string, incomingNote: string, maxLen = 1000): string {
@@ -303,6 +402,8 @@ export async function dryRunScanSource(
 export class InMemoryScannerRepository implements ScannerRepository {
   public readonly jobs = new Map<string, JobNotification>();
   public readonly hashes = new Set<string>();
+  public readonly amendments = new Map<string, AmendmentRecord>();
+  public readonly originalSnapshots = new Map<string, OriginalJobSnapshot>();
   public readonly scanRuns: ScanRunRecord[] = [];
   public readonly users: RegisteredUserRecord[];
   public readonly savedAlerts = new Map<string, DailyUserAlert>();
@@ -311,12 +412,20 @@ export class InMemoryScannerRepository implements ScannerRepository {
     jobs?: JobNotification[];
     hashes?: string[];
     users?: RegisteredUserRecord[];
+    amendments?: AmendmentRecord[];
+    originalSnapshots?: OriginalJobSnapshot[];
   }) {
     for (const job of seed?.jobs ?? []) {
       this.jobs.set(job.id, job);
     }
     for (const hash of seed?.hashes ?? []) {
       this.hashes.add(hash);
+    }
+    for (const amendment of seed?.amendments ?? []) {
+      this.amendments.set(amendment.amendmentKey, amendment);
+    }
+    for (const snap of seed?.originalSnapshots ?? []) {
+      this.originalSnapshots.set(snap.jobId, snap);
     }
     this.users = (seed?.users ?? []).map((u) => ({
       ...u,
@@ -419,6 +528,7 @@ function materializeJobRecord(
       ? 'Upcoming'
       : 'Active';
 
+  const isVerified = decision.verificationStatus === 'Verified Official Notification';
   return {
     ...draft,
     ...ext,
@@ -428,16 +538,16 @@ function materializeJobRecord(
     shortOrg: ext.shortOrg || source.shortCode || source.organizationName.slice(0, 18),
     recruitmentCategory: ext.recruitmentCategory || inferRecruitmentCategory(source),
     advtNumber: candidate.advtNumber,
-    notificationDate: ext.notificationDate || candidate.publicationDate || today,
-    publicationDate: candidate.publicationDate || ext.publicationDate || today,
-    applicationStartDate: ext.applicationStartDate || candidate.publicationDate || today,
+    notificationDate: ext.notificationDate || candidate.publicationDate || '',
+    publicationDate: candidate.publicationDate || ext.publicationDate || '',
+    applicationStartDate: ext.applicationStartDate || '',
     applicationEndDate: ext.applicationEndDate || '',
-    ageCutoffDate: ext.ageCutoffDate || ext.applicationEndDate || today,
+    ageCutoffDate: ext.ageCutoffDate || (isVerified ? ext.applicationEndDate || '' : ''),
     minAge: ext.minAge ?? null,
     maxAgeGeneral: ext.maxAgeGeneral ?? null,
     officialUrl: candidate.officialUrl.slice(0, 500),
     officialPdfUrl: candidate.officialPdfUrl.slice(0, 500),
-    applicationUrl: (ext.applicationUrl || candidate.officialUrl).slice(0, 500),
+    applicationUrl: (ext.applicationUrl || '').slice(0, 500),
     sourceId: source.sourceId.slice(0, 100),
     portalSourceName: (source.shortCode || source.organizationName).slice(0, 120),
     lastVerifiedDate: decision.verificationStatus === 'Verified Official Notification' ? today : '',
@@ -478,6 +588,8 @@ function materializeJobRecord(
 export interface PdfPipelineStats {
   attempted: number;
   extracted: number;
+  completeExtractions: number;
+  partialExtractions: number;
   scannedOrEmpty: number;
   failed: number;
 }
@@ -492,24 +604,57 @@ export interface PipelineOptions {
   now?: Date;
   maxDetailPagesPerRun?: number;
   geminiMaxConcurrent?: number;
+  /** When true, runs full discovery, extraction, verification, matching & alert prep with ZERO repository writes. */
+  dryRun?: boolean;
+  /** Optional FCM dispatcher invoked with newly created alerts (stays in dry-run unless explicitly enabled). */
+  fcmDispatcher?: FcmNotificationDispatcher;
   onAlertsSaved?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
 }
 
+export interface SkippedSourceReason {
+  sourceId: string;
+  reason: string;
+  classification: ErrorClassification | 'policy_inactive' | 'policy_manual';
+}
+
 export interface PipelineSummary {
+  executionId: string;
+  dryRun: boolean;
   startedAt: string;
   completedAt: string;
+  durationMs: number;
   runs: ScanRunRecord[];
+  sourcesAttempted: number;
+  sourcesSucceeded: number;
+  sourcesFailed: number;
+  sourcesSkipped: number;
+  skippedSourceReasons: SkippedSourceReason[];
+  fetchesSucceeded: number;
+  fetchesFailed: number;
+  extractionsAttempted: number;
+  extractionsSucceeded: number;
+  extractionsFailed: number;
+  retriesTotal: number;
+  rateLimitWaits: number;
+  errorClassifications: Partial<Record<ErrorClassification, number>>;
   newJobs: number;
   verifiedJobs: number;
   pendingJobs: number;
+  rejectedJobs: number;
   updatedJobs: number;
   duplicatesSkipped: number;
   blockedSources: string[];
   expiredCount: number;
   events: JobChangeEvent[];
+  matchRecords: MatchRecord[];
   alertsCreated: number;
   alertStats: AlertGenerationStats;
+  fcmReport?: FcmDeliveryReport;
   pdfStats: PdfPipelineStats;
+  amendmentRecords: AmendmentRecord[];
+  pendingAmendments: AmendmentRecord[];
+  ambiguousAmendments: AmendmentRecord[];
+  originalSnapshots: OriginalJobSnapshot[];
 }
 
 interface RobotsCheckResult {
@@ -580,9 +725,17 @@ export async function runDiscoveryPipeline(
   options: PipelineOptions = {}
 ): Promise<PipelineSummary> {
   const now = options.now ?? new Date();
+  const dryRun = Boolean(options.dryRun);
+  const wallStartMs = Date.now();
+  const executionId = `exec-${now.getTime().toString(36)}-${randomUUID().slice(0, 8)}`;
   const today = getTodayIST(now);
   const startedAt = now.toISOString();
-  const fetchFn = options.fetchFn ?? fetch;
+  const recordRun = async (run: ScanRunRecord) => {
+    if (!dryRun) {
+      await repository.recordScanRun(run);
+    }
+    runs.push(run);
+  };
   const enablePdfExtraction = options.enablePdfExtraction ?? true;
   const respectRobots = options.respectRobotsTxt ?? SCANNER_CONFIG.compliance.respectRobotsTxt;
   const rateLimiter = new DomainRateLimiter(
@@ -592,12 +745,54 @@ export async function runDiscoveryPipeline(
   const geminiLimiter = createConcurrencyLimiter(options.geminiMaxConcurrent ?? 2);
   const maxDetailPagesPerRun = options.maxDetailPagesPerRun ?? 8;
 
-  const createAdapterContext = (allowedHostnames: ReadonlySet<string>): AdapterExecutionContext => {
+  // Per-run observability counters (no PII, no secrets, zero fabricated values)
+  let fetchesSucceeded = 0;
+  let fetchesFailed = 0;
+  let retriesTotal = 0;
+  let extractionsAttempted = 0;
+  let extractionsSucceeded = 0;
+  let extractionsFailed = 0;
+  const errorClassifications: Partial<Record<ErrorClassification, number>> = {};
+  const skippedSourceReasons: SkippedSourceReason[] = [];
+  const bumpError = (cls: ErrorClassification) => {
+    errorClassifications[cls] = (errorClassifications[cls] ?? 0) + 1;
+  };
+  const onRetry = () => {
+    retriesTotal++;
+  };
+  const onFetchResult = (ok: boolean, cls?: ErrorClassification) => {
+    if (ok) {
+      fetchesSucceeded++;
+    } else {
+      fetchesFailed++;
+      if (cls) bumpError(cls);
+    }
+  };
+  const defaultSafeFetchCache = new Map<string, typeof fetch>();
+  const getFetchForSource = (sourceId: string, allowedHostnames: ReadonlySet<string>): typeof fetch => {
+    if (options.fetchFn) return options.fetchFn;
+    let cached = defaultSafeFetchCache.get(sourceId);
+    if (!cached) {
+      cached = createSafeHttpFetch({
+        allowedHostnames,
+        maxResponseBytes: SCANNER_CONFIG.http.maxResponseBytes,
+        timeoutMs: SCANNER_CONFIG.http.timeoutMs,
+      });
+      defaultSafeFetchCache.set(sourceId, cached);
+    }
+    return cached;
+  };
+
+  const createAdapterContext = (
+    allowedHostnames: ReadonlySet<string>,
+    sourceFetchFn: typeof fetch
+  ): AdapterExecutionContext => {
     const checkRobotsAndRateLimit = async (
       url: string,
       applyDelay = true
     ): Promise<{ allowed: boolean; reason?: string; crawlDelayMs: number | null }> => {
       if (!isAllowedOfficialUrl(url, allowedHostnames)) {
+        bumpError('allowlist_blocked');
         return {
           allowed: false,
           reason: `URL rejected by exact per-source domain allowlist: ${url}`,
@@ -611,11 +806,12 @@ export async function runDiscoveryPipeline(
         if (!robotsCache.has(hostKey)) {
           robotsCache.set(
             hostKey,
-            await fetchRobotsForOrigin(url, fetchFn, allowedHostnames, options.baseBackoffMs)
+            await fetchRobotsForOrigin(url, sourceFetchFn, allowedHostnames, options.baseBackoffMs)
           );
         }
         const robotsResult = robotsCache.get(hostKey)!;
         if (robotsResult.state === 'unavailable') {
+          bumpError('robots_blocked');
           return {
             allowed: false,
             reason: robotsResult.reason || `robots.txt unavailable for ${hostKey}; refusing to crawl.`,
@@ -626,6 +822,7 @@ export async function runDiscoveryPipeline(
           crawlDelayMs = robotsResult.rules.crawlDelayMs;
           const pathAndQuery = `${parsed.pathname}${parsed.search}`;
           if (!isPathAllowedByRobots(pathAndQuery, robotsResult.rules)) {
+            bumpError('robots_blocked');
             return {
               allowed: false,
               reason: `Blocked by robots.txt rule for ${pathAndQuery}`,
@@ -649,12 +846,14 @@ export async function runDiscoveryPipeline(
         const maxBytes = fetchOpts?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
         const { response, body } = await fetchAndReadWithTimeout(
           url,
-          fetchFn,
+          sourceFetchFn,
           (res) => readResponseTextCapped(res, maxBytes),
           {
             maxResponseBytes: maxBytes,
             baseBackoffMs: options.baseBackoffMs,
             allowedHostnames,
+            onRetry,
+            onFetchResult,
             // Enforces robots.txt & per-destination-host rate limit on EVERY hop and retry attempt
             beforeRequest: (hopUrl) => checkRobotsAndRateLimit(hopUrl, true),
           }
@@ -673,6 +872,203 @@ export async function runDiscoveryPipeline(
   const existingJobs = await repository.listExistingJobs();
   const jobsById = new Map(existingJobs.map((j) => [j.id, j]));
   const knownHashes = await repository.listKnownContentHashes();
+  const inMemoryRepo = repository instanceof InMemoryScannerRepository ? repository : null;
+  const amendmentMap = new Map<string, AmendmentRecord>(
+    inMemoryRepo ? Array.from(inMemoryRepo.amendments.entries()) : []
+  );
+  const originalSnapshotMap = new Map<string, OriginalJobSnapshot>(
+    inMemoryRepo ? Array.from(inMemoryRepo.originalSnapshots.entries()) : []
+  );
+  const knownAmendmentKeys = new Set<string>(amendmentMap.keys());
+  const latestAppliedAmendmentDateByJobId = new Map<string, string>();
+  for (const a of amendmentMap.values()) {
+    if (a.appliedToParent && a.matchedJobId && a.amendmentPublicationDate) {
+      const prev = latestAppliedAmendmentDateByJobId.get(a.matchedJobId) ?? '';
+      if (!prev || a.amendmentPublicationDate > prev) {
+        latestAppliedAmendmentDateByJobId.set(a.matchedJobId, a.amendmentPublicationDate);
+      }
+    }
+  }
+  const captureOriginalSnapshot = (job: JobNotification, originalListingTitle?: string) => {
+    if (originalSnapshotMap.has(job.id)) return;
+    const snap: OriginalJobSnapshot = {
+      jobId: job.id,
+      sourceId: job.sourceId,
+      advtNumber: job.advtNumber,
+      title: job.title,
+      ...(originalListingTitle && originalListingTitle !== job.title ? { originalListingTitle } : {}),
+      applicationStartDate: job.applicationStartDate,
+      applicationEndDate: job.applicationEndDate,
+      vacancies: job.vacancies,
+      officialUrl: job.officialUrl,
+      officialPdfUrl: job.officialPdfUrl,
+      verificationStatus: job.verificationStatus,
+      capturedAt: now.toISOString(),
+    };
+    originalSnapshotMap.set(job.id, snap);
+    if (inMemoryRepo && !dryRun) {
+      inMemoryRepo.originalSnapshots.set(job.id, snap);
+    }
+  };
+  const saveAmendmentRecord = (record: AmendmentRecord) => {
+    amendmentMap.set(record.amendmentKey, record);
+    knownAmendmentKeys.add(record.amendmentKey);
+    if (inMemoryRepo && !dryRun) {
+      inMemoryRepo.amendments.set(record.amendmentKey, record);
+    }
+  };
+  const applyResolvedPendingAmendments = async (parentJob: JobNotification): Promise<number> => {
+    const candidates = Array.from(amendmentMap.values())
+      .filter((a) => !a.appliedToParent && a.linkStatus === 'unresolved_parent_pending')
+      .sort((a, b) =>
+        (a.amendmentPublicationDate || a.discoveredAt).localeCompare(
+          b.amendmentPublicationDate || b.discoveredAt
+        )
+      );
+    let appliedCount = 0;
+    for (const pending of candidates) {
+      const synthCandidate: ExtractedNoticeCandidate = {
+        sourceId: pending.sourceId,
+        advtNumber: pending.parentAdvtNumber,
+        ...(pending.recruitmentCycleId ? { recruitmentCycleId: pending.recruitmentCycleId } : {}),
+        ...(pending.rawRecruitmentCycleId ? { rawRecruitmentCycleId: pending.rawRecruitmentCycleId } : {}),
+        title: pending.title,
+        officialUrl: pending.officialUrl,
+        officialPdfUrl: pending.officialPdfUrl,
+        contentHash: pending.contentHash,
+        isCorrigendum: true,
+        noticeKind:
+          pending.amendmentType === 'cancellation'
+            ? 'cancellation'
+            : pending.amendmentType === 'deadline_extension'
+            ? 'deadline_extension'
+            : pending.amendmentType === 'vacancy_revision'
+            ? 'vacancy_revision'
+            : 'corrigendum',
+        verificationStatus: 'Pending Verification',
+        publicationDate: pending.amendmentPublicationDate,
+        amendmentDetails: {
+          sourceId: pending.sourceId,
+          contentHash: pending.contentHash,
+          amendmentKey: pending.amendmentKey,
+          amendmentType: pending.amendmentType,
+          parentAdvtNumber: pending.parentAdvtNumber,
+          ...(pending.recruitmentCycleId ? { recruitmentCycleId: pending.recruitmentCycleId } : {}),
+          ...(pending.rawRecruitmentCycleId ? { rawRecruitmentCycleId: pending.rawRecruitmentCycleId } : {}),
+          corrigendumIdentifier: pending.corrigendumIdentifier,
+          title: pending.title,
+          officialUrl: pending.officialUrl,
+          officialPdfUrl: pending.officialPdfUrl,
+          amendmentPublicationDate: pending.amendmentPublicationDate,
+          ...(pending.parentAdvertisementDate ? { parentAdvertisementDate: pending.parentAdvertisementDate } : {}),
+          previousApplicationStartDate: pending.previousApplicationStartDate,
+          revisedApplicationStartDate: pending.revisedApplicationStartDate,
+          previousApplicationEndDate: pending.previousApplicationEndDate,
+          revisedApplicationEndDate: pending.revisedApplicationEndDate,
+          previousVacancies: pending.previousVacancies,
+          revisedVacancies: pending.revisedVacancies,
+          otherChangedFields: pending.otherChangedFields,
+          evidencePageNumber: pending.evidencePageNumber,
+          evidenceSnippet: pending.evidenceSnippet,
+          confidence: pending.confidence,
+          uncertainty: pending.uncertainty,
+          conflicts: pending.conflicts,
+        },
+        extractedJob: {
+          applicationEndDate: pending.revisedApplicationEndDate,
+          applicationStartDate: pending.revisedApplicationStartDate,
+          vacancies: pending.revisedVacancies ?? null,
+        },
+      };
+      // Check against current jobs without short-circuiting on already-seen hash/key for THIS pending record
+      const current = jobsById.get(parentJob.id) ?? parentJob;
+      const tempKeys = new Set(knownAmendmentKeys);
+      tempKeys.delete(pending.amendmentKey);
+      const tempHashes = new Set(knownHashes);
+      tempHashes.delete(pending.contentHash);
+      const recon = reconcileCandidateWithExisting(synthCandidate, Array.from(jobsById.values()), tempHashes, {
+        knownAmendmentKeys: tempKeys,
+        latestAppliedAmendmentDateByJobId,
+      });
+      if (recon.action === 'corrigendum_ambiguous') {
+        saveAmendmentRecord({
+          ...pending,
+          linkStatus: 'ambiguous_multiple_parents',
+          candidateParentIds: recon.candidateParentIds,
+        });
+        continue;
+      }
+      if (recon.action === 'corrigendum_unresolved' || !recon.matchedJobId || recon.matchedJobId !== current.id) {
+        continue;
+      }
+      if (recon.updatedFields) {
+        captureOriginalSnapshot(current);
+        const mergedNote = mergeVerificationNotes(
+          current.verificationNotes ?? '',
+          recon.updatedFields.verificationNotes ?? '',
+          1000
+        );
+        const updatedJob: JobNotification = {
+          ...current,
+          ...recon.updatedFields,
+          verificationNotes: mergedNote,
+          updatedAt: now.toISOString(),
+          verificationHistory: [
+            ...(current.verificationHistory ?? []),
+            {
+              status: recon.updatedFields.verificationStatus ?? current.verificationStatus,
+              action: (recon.action === 'corrigendum_cancellation' ? 'cancelled' : 'updated') as
+                | 'cancelled'
+                | 'updated',
+              note: `[Reconciled pending amendment] ${recon.reason}`.slice(0, 300),
+              byUid: 'system-automated-scanner',
+              byEmail: 'automated-scanner@system',
+              at: now.toISOString(),
+            },
+          ].slice(-25),
+        };
+        if (!dryRun) {
+          await repository.upsertJob(updatedJob, pending.contentHash);
+        }
+        jobsById.set(updatedJob.id, updatedJob);
+        updatedJobs++;
+        appliedCount++;
+        const updatedAmendment: AmendmentRecord = {
+          ...pending,
+          previousApplicationEndDate: pending.previousApplicationEndDate ?? current.applicationEndDate,
+          previousVacancies:
+            pending.previousVacancies ?? (typeof current.vacancies === 'number' ? current.vacancies : undefined),
+          linkStatus: recon.linkStatus ?? 'linked_exact_advt',
+          matchedJobId: updatedJob.id,
+          candidateParentIds: [updatedJob.id],
+          appliedToParent: !(recon.conflicts && recon.conflicts.length > 0),
+        };
+        saveAmendmentRecord(updatedAmendment);
+        if (updatedAmendment.appliedToParent && updatedAmendment.amendmentPublicationDate) {
+          const prevDt = latestAppliedAmendmentDateByJobId.get(updatedJob.id) ?? '';
+          if (!prevDt || updatedAmendment.amendmentPublicationDate > prevDt) {
+            latestAppliedAmendmentDateByJobId.set(updatedJob.id, updatedAmendment.amendmentPublicationDate);
+          }
+        }
+        events.push({
+          eventId: `${recon.action}-${updatedJob.id}-${pending.contentHash.slice(0, 8)}`,
+          type:
+            recon.action === 'corrigendum_cancellation'
+              ? 'status_cancelled'
+              : recon.action === 'corrigendum_deadline_change'
+              ? 'deadline_extended'
+              : 'corrigendum',
+          jobId: updatedJob.id,
+          jobTitle: updatedJob.title,
+          shortOrg: updatedJob.shortOrg,
+          summary: recon.reason,
+          officialUrl: pending.officialUrl,
+          date: today,
+        });
+      }
+    }
+    return appliedCount;
+  };
 
   const runs: ScanRunRecord[] = [];
   const events: JobChangeEvent[] = [];
@@ -680,12 +1076,15 @@ export async function runDiscoveryPipeline(
   const pdfStats: PdfPipelineStats = {
     attempted: 0,
     extracted: 0,
+    completeExtractions: 0,
+    partialExtractions: 0,
     scannedOrEmpty: 0,
     failed: 0,
   };
   let newJobs = 0;
   let verifiedJobs = 0;
   let pendingJobs = 0;
+  let rejectedJobs = 0;
   let updatedJobs = 0;
   let duplicatesSkipped = 0;
 
@@ -695,6 +1094,14 @@ export async function runDiscoveryPipeline(
     let resolvedAdapterId: string | undefined;
 
     if (!source.active || source.collectionMethod === 'Manual PDF Review') {
+      const reason = !source.active
+        ? 'Source is inactive.'
+        : 'Source marked Manual PDF Review; skipped by automated fetcher.';
+      skippedSourceReasons.push({
+        sourceId: source.sourceId,
+        reason,
+        classification: !source.active ? 'policy_inactive' : 'policy_manual',
+      });
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
@@ -705,18 +1112,22 @@ export async function runDiscoveryPipeline(
         newNoticesFound: 0,
         corrigendaDetected: 0,
         duplicatesSkipped: 0,
-        errorMessage: !source.active
-          ? 'Source is inactive.'
-          : 'Source marked Manual PDF Review; skipped by automated fetcher.',
+        errorMessage: reason,
       };
-      await repository.recordScanRun(run);
-      runs.push(run);
+      await recordRun(run);
       continue;
     }
 
     const allowedHosts = getApprovedHostnamesForSource(source.sourceId);
     const targetUrl = source.feedUrl || source.officialRecruitmentPage;
     if (!isAllowedOfficialUrl(targetUrl, allowedHosts)) {
+      const reason = `Source URL rejected by exact per-source domain allowlist: ${targetUrl}`;
+      bumpError('allowlist_blocked');
+      skippedSourceReasons.push({
+        sourceId: source.sourceId,
+        reason,
+        classification: 'allowlist_blocked',
+      });
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
@@ -727,20 +1138,26 @@ export async function runDiscoveryPipeline(
         newNoticesFound: 0,
         corrigendaDetected: 0,
         duplicatesSkipped: 0,
-        errorMessage: `Source URL rejected by exact per-source domain allowlist: ${targetUrl}`,
+        errorMessage: reason,
       };
-      await repository.recordScanRun(run);
-      runs.push(run);
+      await recordRun(run);
       continue;
     }
+
+    const sourceFetchFn = getFetchForSource(source.sourceId, allowedHosts);
 
     try {
       const adapter = resolveSourceAdapter(source);
       resolvedAdapterId = adapter.adapterId;
-      const adapterCtx = createAdapterContext(allowedHosts);
+      const adapterCtx = createAdapterContext(allowedHosts, sourceFetchFn);
       const discovery = await adapter.discover(source, adapterCtx);
 
       if (discovery.policySkippedReason) {
+        skippedSourceReasons.push({
+          sourceId: source.sourceId,
+          reason: discovery.policySkippedReason,
+          classification: classifyScannerError(discovery.policySkippedReason),
+        });
         const run: ScanRunRecord = {
           runId,
           sourceId: source.sourceId,
@@ -756,13 +1173,13 @@ export async function runDiscoveryPipeline(
           warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
           errorMessage: discovery.policySkippedReason,
         };
-        await repository.recordScanRun(run);
-        runs.push(run);
+        await recordRun(run);
         continue;
       }
 
       if (discovery.blockedReason) {
         blockedSources.push(source.sourceId);
+        bumpError('captcha_or_auth');
         const run: ScanRunRecord = {
           runId,
           sourceId: source.sourceId,
@@ -778,8 +1195,7 @@ export async function runDiscoveryPipeline(
           warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
           errorMessage: `Stopped cleanly due to ${discovery.blockedReason} (no bypass attempted).`,
         };
-        await repository.recordScanRun(run);
-        runs.push(run);
+        await recordRun(run);
         continue;
       }
 
@@ -800,8 +1216,7 @@ export async function runDiscoveryPipeline(
           warnings: discovery.warnings.length > 0 ? discovery.warnings : undefined,
           errorMessage: `Portal returned HTTP ${discovery.httpErrorStatus}.`,
         };
-        await repository.recordScanRun(run);
-        runs.push(run);
+        await recordRun(run);
         continue;
       }
 
@@ -813,24 +1228,59 @@ export async function runDiscoveryPipeline(
       let srcVerified = 0;
       let srcPending = 0;
 
+      // Phase 4.15 deterministic batch processing:
+      // 1. Extract all candidate advertisements and amendments first.
+      // 2. Process parent advertisements BEFORE amendments (deferring Expired status for any new parent
+      //    with a matching same-run deadline extension).
+      // 3. Reconcile amendments chronologically.
+      // 4. Finalize lifecycle status & verification decision after effective deadline is computed.
+      type PreparedEntry = {
+        idx: number;
+        rawItem: RawFeedItem;
+        extraction: ReturnType<typeof extractStructuredNotice>;
+        pdfNote: string;
+        resolvedTitle: string;
+        replacedGenericAnchor: boolean;
+        stableIdentityKey: string;
+        contentHash: string;
+        amendmentDetailsWithHash: ExtractedNoticeCandidate['amendmentDetails'];
+        candidate: ExtractedNoticeCandidate & {
+          mentionedOrganization?: string;
+          contradictions?: string[];
+          aiWarnings?: string[];
+        };
+      };
+
+      const preparedEntries: PreparedEntry[] = [];
+      let prepIdx = 0;
+
       for (const rawItem of rawItems) {
-        let extraction = extractStructuredNotice(rawItem, source);
+        extractionsAttempted++;
+        const parentPageContext = `${rawItem.summaryText ?? ''}\n${rawItem.rawContent ?? ''}`.slice(0, 1_500);
+        let extraction = extractStructuredNotice(rawItem, source, {
+          extractedAt: now.toISOString(),
+          pdfExtracted: false,
+          parentPageContext,
+        });
         let pdfNote = '';
 
         // Download & extract official notification PDF when critical fields are still missing.
-        // Always enforces exact per-source allowlist, robots.txt, and per-destination-host rate limit on every hop.
+        // Always enforces exact per-source allowlist, DNS pinning, robots.txt, and per-destination-host rate limit on every hop.
         if (
           enablePdfExtraction &&
           rawItem.officialPdfUrl &&
           extraction.uncertainFields.some((f) =>
-            ['advtNumber', 'applicationEndDate', 'minEducation', 'ageLimit', 'vacancies'].includes(f)
+            ['title', 'advtNumber', 'applicationEndDate', 'minEducation', 'ageLimit', 'vacancies'].includes(f)
           )
         ) {
           pdfStats.attempted++;
-          const pdfResult = await fetchAndExtractOfficialPdf(rawItem.officialPdfUrl, fetchFn, {
+          const sourceMaxPages = getMaxPdfPagesForSource(source.sourceId);
+          const pdfResult = await fetchAndExtractOfficialPdf(rawItem.officialPdfUrl, sourceFetchFn, {
             allowedHostnames: allowedHosts,
+            maxPages: sourceMaxPages,
             beforeRequest: async (pdfHopUrl) => {
               if (!isAllowedOfficialUrl(pdfHopUrl, allowedHosts)) {
+                bumpError('allowlist_blocked');
                 return { allowed: false, reason: `PDF URL rejected by exact per-source allowlist: ${pdfHopUrl}` };
               }
               let crawlDelayMs: number | null = null;
@@ -840,11 +1290,12 @@ export async function runDiscoveryPipeline(
                 if (!robotsCache.has(hostKey)) {
                   robotsCache.set(
                     hostKey,
-                    await fetchRobotsForOrigin(pdfHopUrl, fetchFn, allowedHosts, options.baseBackoffMs)
+                    await fetchRobotsForOrigin(pdfHopUrl, sourceFetchFn, allowedHosts, options.baseBackoffMs)
                   );
                 }
                 const robotsResult = robotsCache.get(hostKey)!;
                 if (robotsResult.state === 'unavailable') {
+                  bumpError('robots_blocked');
                   return {
                     allowed: false,
                     reason: robotsResult.reason || `robots.txt unavailable for PDF host ${hostKey}.`,
@@ -854,6 +1305,7 @@ export async function runDiscoveryPipeline(
                   crawlDelayMs = robotsResult.rules.crawlDelayMs;
                   const pathAndQuery = `${parsed.pathname}${parsed.search}`;
                   if (!isPathAllowedByRobots(pathAndQuery, robotsResult.rules)) {
+                    bumpError('robots_blocked');
                     return {
                       allowed: false,
                       reason: `PDF blocked by robots.txt rule for ${pathAndQuery}`,
@@ -867,15 +1319,64 @@ export async function runDiscoveryPipeline(
           });
           if (pdfResult.status === 'extracted' && pdfResult.text) {
             pdfStats.extracted++;
+            const coverage: PdfCoverageSummary = {
+              totalPages: pdfResult.totalPages,
+              pagesExtracted: pdfResult.pagesExtracted,
+              extractedPageNumbers:
+                pdfResult.extractedPageNumbers ??
+                Array.from({ length: pdfResult.pagesExtracted }, (_, i) => i + 1),
+              isComplete: pdfResult.isComplete ?? pdfResult.pagesExtracted >= pdfResult.totalPages,
+              truncated: pdfResult.truncated ?? pdfResult.pagesExtracted < pdfResult.totalPages,
+              ...(pdfResult.selectionStrategy ? { selectionStrategy: pdfResult.selectionStrategy } : {}),
+              ...(pdfResult.tocDetected !== undefined ? { tocDetected: pdfResult.tocDetected } : {}),
+              ...(pdfResult.printedPageOffset !== undefined ? { printedPageOffset: pdfResult.printedPageOffset } : {}),
+              ...(pdfResult.offsetCalibrationReason ? { offsetCalibrationReason: pdfResult.offsetCalibrationReason } : {}),
+              ...(pdfResult.pageSelectionReasons ? { pageSelectionReasons: pdfResult.pageSelectionReasons } : {}),
+            };
+            if (coverage.isComplete) {
+              pdfStats.completeExtractions++;
+            } else {
+              pdfStats.partialExtractions++;
+            }
             rawItem.rawContent = `${rawItem.rawContent ?? ''}\n${pdfResult.text}`;
-            extraction = extractStructuredNotice(rawItem, source);
-            pdfNote = `PDF text extracted (${pdfResult.pagesExtracted}/${pdfResult.totalPages} pages).`;
+            extraction = extractStructuredNotice(rawItem, source, {
+              extractedAt: now.toISOString(),
+              pdfExtracted: true,
+              pdfPages: pdfResult.pages,
+              pdfCoverage: coverage,
+              parentPageContext,
+              pdfUnreadable: false,
+            });
+            const qualityLabel = pdfResult.pdfQuality ?? (coverage.isComplete ? 'readable' : 'partial');
+            const strategyLabel = coverage.selectionStrategy ? `, strategy=${coverage.selectionStrategy}` : '';
+            pdfNote = `PDF text extracted (${coverage.pagesExtracted}/${coverage.totalPages} pages, ${coverage.isComplete ? 'complete' : 'partial'}, quality=${qualityLabel}${strategyLabel}).`;
+            if (coverage.truncated && pdfResult.reason) {
+              runWarnings.push(pdfResult.reason);
+            }
           } else if (pdfResult.status === 'scanned_or_empty') {
             pdfStats.scannedOrEmpty++;
-            pdfNote = 'PDF appears scanned/image-only; manual or OCR verification required.';
+            extraction = extractStructuredNotice(rawItem, source, {
+              extractedAt: now.toISOString(),
+              pdfExtracted: false,
+              parentPageContext,
+              pdfUnreadable: true,
+            });
+            const qualityLabel = pdfResult.pdfQuality ?? 'scanned_or_empty';
+            pdfNote = `PDF appears scanned/image-only (quality=${qualityLabel}); manual or OCR verification required.`;
+            runWarnings.push(pdfNote);
           } else {
             pdfStats.failed++;
-            pdfNote = pdfResult.reason ? `PDF extraction skipped (${pdfResult.status}): ${pdfResult.reason}` : '';
+            extraction = extractStructuredNotice(rawItem, source, {
+              extractedAt: now.toISOString(),
+              pdfExtracted: false,
+              parentPageContext,
+              pdfUnreadable: true,
+            });
+            const kindLabel = pdfResult.failureKind ? `/${pdfResult.failureKind}` : '';
+            const qualityLabel = pdfResult.pdfQuality ? `, quality=${pdfResult.pdfQuality}` : '';
+            pdfNote = pdfResult.reason
+              ? `PDF extraction skipped (${pdfResult.status}${kindLabel}${qualityLabel}): ${pdfResult.reason}`
+              : '';
             if (pdfNote) runWarnings.push(pdfNote);
           }
         }
@@ -895,40 +1396,311 @@ export async function runDiscoveryPipeline(
           }
         }
 
+        if (extraction.advtNumber || extraction.recruitmentCycleId || extraction.extractedJob?.applicationEndDate || extraction.extractedJob?.minEducation) {
+          extractionsSucceeded++;
+        } else {
+          extractionsFailed++;
+        }
+
+        const resolvedTitle = extraction.extractedJob?.title?.trim() || rawItem.title;
+        const replacedGenericAnchor = resolvedTitle !== rawItem.title;
+
+        const stableIdentityKey = computeStableIdentityKey({
+          sourceId: source.sourceId,
+          advtNumber: extraction.advtNumber,
+          recruitmentCycleId: extraction.recruitmentCycleId,
+          officialPdfUrl: rawItem.officialPdfUrl,
+          officialUrl: rawItem.officialUrl,
+          title: resolvedTitle,
+        });
         const contentHash = computeNoticeHash({
           sourceId: source.sourceId,
           advtNumber: extraction.advtNumber,
-          title: rawItem.title,
+          title: resolvedTitle,
           officialUrl: rawItem.officialUrl,
+          officialPdfUrl: rawItem.officialPdfUrl,
         });
+        const amendmentDetailsWithHash = extraction.amendmentDetails
+          ? {
+              ...extraction.amendmentDetails,
+              contentHash,
+              amendmentKey: buildAmendmentKey({
+                sourceId: source.sourceId,
+                parentAdvtNumber: extraction.advtNumber,
+                recruitmentCycleId: extraction.recruitmentCycleId,
+                corrigendumIdentifier: extraction.amendmentDetails.corrigendumIdentifier,
+                officialPdfUrl: rawItem.officialPdfUrl,
+                officialUrl: rawItem.officialUrl,
+                title: resolvedTitle,
+                amendmentPublicationDate: extraction.amendmentDetails.amendmentPublicationDate,
+              }),
+            }
+          : undefined;
 
-        const candidate: ExtractedNoticeCandidate = {
+        const candidate: PreparedEntry['candidate'] = {
           sourceId: source.sourceId,
           advtNumber: extraction.advtNumber,
-          title: rawItem.title,
+          ...(extraction.recruitmentCycleId ? { recruitmentCycleId: extraction.recruitmentCycleId } : {}),
+          ...(extraction.rawRecruitmentCycleId ? { rawRecruitmentCycleId: extraction.rawRecruitmentCycleId } : {}),
+          title: resolvedTitle,
           officialUrl: rawItem.officialUrl,
           officialPdfUrl: rawItem.officialPdfUrl,
           contentHash,
+          stableIdentityKey,
           isCorrigendum: extraction.isCorrigendum,
           noticeKind: extraction.noticeKind,
+          amendmentDetails: amendmentDetailsWithHash,
           verificationStatus: 'Pending Verification',
           publicationDate: rawItem.publicationDate,
           extractedJob: extraction.extractedJob,
           evidence: extraction.evidence,
           uncertainFields: extraction.uncertainFields,
           usedAiExtraction: extraction.usedAiExtraction,
+          mentionedOrganization: extraction.mentionedOrganization,
+          contradictions: extraction.contradictions,
+          aiWarnings: extraction.aiWarnings,
+          pdfCoverage: extraction.pdfCoverage,
         };
 
+        if (extraction.noticeKind === 'post_application_notice') {
+          srcDup++;
+          duplicatesSkipped++;
+          knownHashes.add(contentHash);
+          const roleNote = extraction.isSupplementaryEvidence
+            ? ' (supplementary evidence only, not a new vacancy)'
+            : '';
+          const reasonSuffix =
+            extraction.documentClassification?.reasons?.length
+              ? ` [${extraction.documentClassification.reasons.join(' ')}]`
+              : '';
+          runWarnings.push(
+            `Skipped post-application procedural notice${roleNote}: ${rawItem.title.slice(0, 100)}${reasonSuffix}`
+          );
+          continue;
+        }
+
+        preparedEntries.push({
+          idx: prepIdx++,
+          rawItem,
+          extraction,
+          pdfNote,
+          resolvedTitle,
+          replacedGenericAnchor,
+          stableIdentityKey,
+          contentHash,
+          amendmentDetailsWithHash,
+          candidate,
+        });
+      }
+
+      const isEntryAmendment = (entry: PreparedEntry) =>
+        entry.candidate.isCorrigendum ||
+        entry.candidate.noticeKind === 'deadline_extension' ||
+        entry.candidate.noticeKind === 'vacancy_revision' ||
+        entry.candidate.noticeKind === 'cancellation';
+
+      const parentEntries = preparedEntries.filter((e) => !isEntryAmendment(e));
+      const amendmentEntries = preparedEntries
+        .filter((e) => isEntryAmendment(e))
+        .sort((a, b) => {
+          const dtA = a.amendmentDetailsWithHash?.amendmentPublicationDate || a.candidate.publicationDate || '';
+          const dtB = b.amendmentDetailsWithHash?.amendmentPublicationDate || b.candidate.publicationDate || '';
+          if (dtA && dtB && dtA !== dtB) return dtA.localeCompare(dtB);
+          if (dtA && !dtB) return -1;
+          if (!dtA && dtB) return 1;
+          return a.idx - b.idx;
+        });
+
+      const entryMatchesParent = (amend: PreparedEntry, parent: PreparedEntry): boolean => {
+        const aAdvt = normalizeAdvtNumber(amend.candidate.advtNumber);
+        const pAdvt = normalizeAdvtNumber(parent.candidate.advtNumber);
+        if (aAdvt && pAdvt) return aAdvt === pAdvt;
+        const aCycle = normalizeRecruitmentCycleId(amend.candidate.recruitmentCycleId);
+        const pCycle = normalizeRecruitmentCycleId(parent.candidate.recruitmentCycleId);
+        if (aCycle && pCycle) return aCycle === pCycle;
+        const aPdf = normalizeOfficialPdfUrl(amend.candidate.officialPdfUrl);
+        const pPdf = normalizeOfficialPdfUrl(parent.candidate.officialPdfUrl);
+        return Boolean(aPdf && pPdf && aPdf === pPdf);
+      };
+
+      const deferredBatchParentIds = new Set<string>();
+      const deferredParentMeta = new Map<
+        string,
+        {
+          entry: PreparedEntry;
+          originalEndDate: string;
+          originalDecisionReasons: string[];
+        }
+      >();
+
+      // Phase 4.15 Step 2: Materialize parent advertisements first (deferring Expired stamping if a same-run extension applies)
+      for (const entry of parentEntries) {
+        const { rawItem, pdfNote, contentHash, candidate, replacedGenericAnchor } = entry;
         const reconciliation = reconcileCandidateWithExisting(
           candidate,
           Array.from(jobsById.values()),
-          knownHashes
+          knownHashes,
+          { knownAmendmentKeys, latestAppliedAmendmentDateByJobId }
+        );
+        if (reconciliation.action === 'duplicate') {
+          srcDup++;
+          duplicatesSkipped++;
+          knownHashes.add(contentHash);
+          continue;
+        }
+
+        const initialDecision = verifyCandidateEvidence(candidate, source, now, allowedHosts);
+        const origEndDate = candidate.extractedJob?.applicationEndDate ?? '';
+        const hasSameRunExtension =
+          initialDecision.verificationStatus === 'Expired' &&
+          amendmentEntries.some(
+            (a) =>
+              entryMatchesParent(a, entry) &&
+              !(a.amendmentDetailsWithHash?.conflicts?.length) &&
+              Boolean(a.amendmentDetailsWithHash?.revisedApplicationEndDate) &&
+              a.amendmentDetailsWithHash!.revisedApplicationEndDate! >= today
+          );
+
+        const decision = hasSameRunExtension
+          ? {
+              ...initialDecision,
+              verificationStatus: 'Pending Verification' as const,
+              decisionStatus: 'Pending Verification' as const,
+              isPublished: false,
+              reasons: [
+                `Original deadline (${origEndDate}) passed, awaiting same-run extension evaluation before finalizing status.`,
+              ],
+            }
+          : initialDecision;
+
+        candidate.verificationStatus = decision.verificationStatus;
+        const provenanceNotes: string[] = [];
+        if (replacedGenericAnchor) {
+          provenanceNotes.push(
+            `Title derived from official PDF (original listing anchor: "${rawItem.title.slice(0, 60)}").`
+          );
+        }
+        if (pdfNote) provenanceNotes.push(pdfNote);
+        candidate.verificationNotes = [...decision.reasons, ...provenanceNotes];
+
+        const jobRecord = materializeJobRecord(
+          candidate,
+          source,
+          { ...decision, reasons: candidate.verificationNotes },
+          now
+        );
+        if (!dryRun) {
+          await repository.upsertJob(jobRecord, contentHash);
+        }
+        jobsById.set(jobRecord.id, jobRecord);
+        knownHashes.add(contentHash);
+        captureOriginalSnapshot(jobRecord, replacedGenericAnchor ? rawItem.title : undefined);
+        srcNew++;
+        newJobs++;
+
+        if (hasSameRunExtension) {
+          deferredBatchParentIds.add(jobRecord.id);
+          deferredParentMeta.set(jobRecord.id, {
+            entry,
+            originalEndDate: origEndDate,
+            originalDecisionReasons: initialDecision.reasons,
+          });
+        } else {
+          if (decision.decisionStatus === 'Rejected') rejectedJobs++;
+          if (decision.verificationStatus === 'Verified Official Notification') {
+            srcVerified++;
+            verifiedJobs++;
+            events.push({
+              eventId: `new-${jobRecord.id}`,
+              type: 'new_verified_job',
+              jobId: jobRecord.id,
+              jobTitle: jobRecord.title,
+              shortOrg: jobRecord.shortOrg,
+              summary: `Officially verified notification published (${jobRecord.advtNumber || jobRecord.sourceId}).`,
+              officialUrl: jobRecord.officialUrl,
+              date: today,
+            });
+          } else {
+            srcPending++;
+            pendingJobs++;
+          }
+        }
+
+        const reconciledPending = await applyResolvedPendingAmendments(jobRecord);
+        srcCorr += reconciledPending;
+      }
+
+      // Phase 4.15 Step 3: Reconcile same-run amendments chronologically
+      for (const entry of amendmentEntries) {
+        const { rawItem, extraction, resolvedTitle, contentHash, amendmentDetailsWithHash, candidate } = entry;
+        const reconciliation = reconcileCandidateWithExisting(
+          candidate,
+          Array.from(jobsById.values()),
+          knownHashes,
+          { knownAmendmentKeys, latestAppliedAmendmentDateByJobId }
         );
 
         if (reconciliation.action === 'duplicate') {
           srcDup++;
           duplicatesSkipped++;
           knownHashes.add(contentHash);
+          if (amendmentDetailsWithHash) {
+            knownAmendmentKeys.add(amendmentDetailsWithHash.amendmentKey);
+          }
+          continue;
+        }
+
+        if (
+          reconciliation.action === 'corrigendum_unresolved' ||
+          reconciliation.action === 'corrigendum_ambiguous'
+        ) {
+          srcCorr++;
+          knownHashes.add(contentHash);
+          const baseAmend = amendmentDetailsWithHash ?? {
+            sourceId: source.sourceId,
+            contentHash,
+            amendmentKey: buildAmendmentKey({
+              sourceId: source.sourceId,
+              parentAdvtNumber: extraction.advtNumber,
+              recruitmentCycleId: extraction.recruitmentCycleId,
+              officialPdfUrl: rawItem.officialPdfUrl,
+              officialUrl: rawItem.officialUrl,
+              title: resolvedTitle,
+              amendmentPublicationDate: rawItem.publicationDate,
+            }),
+            amendmentType: (extraction.noticeKind === 'cancellation'
+              ? 'cancellation'
+              : extraction.noticeKind === 'deadline_extension'
+              ? 'deadline_extension'
+              : extraction.noticeKind === 'vacancy_revision'
+              ? 'vacancy_revision'
+              : 'corrigendum') as AmendmentRecord['amendmentType'],
+            parentAdvtNumber: extraction.advtNumber,
+            ...(extraction.recruitmentCycleId ? { recruitmentCycleId: extraction.recruitmentCycleId } : {}),
+            ...(extraction.rawRecruitmentCycleId ? { rawRecruitmentCycleId: extraction.rawRecruitmentCycleId } : {}),
+            title: resolvedTitle.slice(0, 220),
+            officialUrl: rawItem.officialUrl,
+            officialPdfUrl: rawItem.officialPdfUrl,
+            amendmentPublicationDate: rawItem.publicationDate,
+            otherChangedFields: [],
+            evidenceSnippet: resolvedTitle.slice(0, 220),
+            confidence: 'low' as const,
+            uncertainty: 'needs_review' as const,
+            conflicts: [],
+          };
+          saveAmendmentRecord({
+            ...baseAmend,
+            amendmentId: `amd-${createHash('sha256').update(baseAmend.amendmentKey).digest('hex').slice(0, 12)}`,
+            linkStatus:
+              reconciliation.linkStatus ??
+              (reconciliation.action === 'corrigendum_ambiguous'
+                ? 'ambiguous_multiple_parents'
+                : 'unresolved_parent_pending'),
+            candidateParentIds: reconciliation.candidateParentIds ?? [],
+            appliedToParent: false,
+            discoveredAt: now.toISOString(),
+          });
+          runWarnings.push(reconciliation.reason);
           continue;
         }
 
@@ -942,6 +1714,7 @@ export async function runDiscoveryPipeline(
           const existing = jobsById.get(reconciliation.matchedJobId);
           if (!existing) continue;
           srcCorr++;
+          captureOriginalSnapshot(existing);
           const mergedNote = mergeVerificationNotes(
             existing.verificationNotes ?? '',
             reconciliation.updatedFields.verificationNotes ?? '',
@@ -966,10 +1739,69 @@ export async function runDiscoveryPipeline(
               },
             ].slice(-25),
           };
-          await repository.upsertJob(updatedJob, contentHash);
+          if (!dryRun) {
+            await repository.upsertJob(updatedJob, contentHash);
+          }
           jobsById.set(updatedJob.id, updatedJob);
           knownHashes.add(contentHash);
           updatedJobs++;
+
+          const baseAmend = amendmentDetailsWithHash ?? {
+            sourceId: source.sourceId,
+            contentHash,
+            amendmentKey: buildAmendmentKey({
+              sourceId: source.sourceId,
+              parentAdvtNumber: existing.advtNumber || extraction.advtNumber,
+              recruitmentCycleId: extraction.recruitmentCycleId,
+              officialPdfUrl: rawItem.officialPdfUrl,
+              officialUrl: rawItem.officialUrl,
+              title: resolvedTitle,
+              amendmentPublicationDate: rawItem.publicationDate,
+            }),
+            amendmentType: (reconciliation.action === 'corrigendum_cancellation'
+              ? 'cancellation'
+              : reconciliation.action === 'corrigendum_deadline_change'
+              ? 'deadline_extension'
+              : extraction.noticeKind === 'vacancy_revision'
+              ? 'vacancy_revision'
+              : 'corrigendum') as AmendmentRecord['amendmentType'],
+            parentAdvtNumber: existing.advtNumber || extraction.advtNumber,
+            ...(extraction.recruitmentCycleId ? { recruitmentCycleId: extraction.recruitmentCycleId } : {}),
+            ...(extraction.rawRecruitmentCycleId ? { rawRecruitmentCycleId: extraction.rawRecruitmentCycleId } : {}),
+            title: resolvedTitle.slice(0, 220),
+            officialUrl: rawItem.officialUrl,
+            officialPdfUrl: rawItem.officialPdfUrl,
+            amendmentPublicationDate: rawItem.publicationDate,
+            otherChangedFields: [],
+            evidenceSnippet: resolvedTitle.slice(0, 220),
+            confidence: 'medium' as const,
+            uncertainty: 'needs_review' as const,
+            conflicts: reconciliation.conflicts ?? [],
+          };
+          const wasApplied =
+            !(reconciliation.conflicts && reconciliation.conflicts.length > 0) &&
+            (reconciliation.action === 'corrigendum_cancellation' ||
+              reconciliation.action === 'corrigendum_deadline_change' ||
+              reconciliation.updatedFields.vacancies !== undefined);
+          saveAmendmentRecord({
+            ...baseAmend,
+            amendmentId: `amd-${createHash('sha256').update(baseAmend.amendmentKey).digest('hex').slice(0, 12)}`,
+            previousApplicationEndDate: baseAmend.previousApplicationEndDate ?? existing.applicationEndDate,
+            previousVacancies:
+              baseAmend.previousVacancies ?? (typeof existing.vacancies === 'number' ? existing.vacancies : undefined),
+            conflicts: reconciliation.conflicts ?? baseAmend.conflicts,
+            linkStatus: reconciliation.linkStatus ?? 'linked_exact_advt',
+            matchedJobId: updatedJob.id,
+            candidateParentIds: [updatedJob.id],
+            appliedToParent: wasApplied,
+            discoveredAt: now.toISOString(),
+          });
+          if (wasApplied && baseAmend.amendmentPublicationDate) {
+            const prevDt = latestAppliedAmendmentDateByJobId.get(updatedJob.id) ?? '';
+            if (!prevDt || baseAmend.amendmentPublicationDate > prevDt) {
+              latestAppliedAmendmentDateByJobId.set(updatedJob.id, baseAmend.amendmentPublicationDate);
+            }
+          }
 
           events.push({
             eventId: `${reconciliation.action}-${updatedJob.id}-${contentHash.slice(0, 8)}`,
@@ -986,42 +1818,81 @@ export async function runDiscoveryPipeline(
             officialUrl: candidate.officialUrl,
             date: today,
           });
-          continue;
+        }
+      }
+
+      // Phase 4.15 Step 4: Finalize lifecycle status & verification decision for any deferred same-run parents
+      for (const jobId of deferredBatchParentIds) {
+        const meta = deferredParentMeta.get(jobId);
+        const currentJob = jobsById.get(jobId);
+        if (!meta || !currentJob) continue;
+        const appliedExtensions = Array.from(amendmentMap.values()).filter(
+          (a) =>
+            a.matchedJobId === jobId &&
+            a.appliedToParent &&
+            a.revisedApplicationEndDate === currentJob.applicationEndDate &&
+            a.conflicts.length === 0
+        );
+        const authoritativePreDeadlineExt = appliedExtensions.find(
+          (a) =>
+            Boolean(a.amendmentPublicationDate) &&
+            Boolean(meta.originalEndDate) &&
+            a.amendmentPublicationDate! <= meta.originalEndDate &&
+            currentJob.applicationEndDate >= today
+        );
+        let finalStatus = currentJob.verificationStatus;
+        let finalPublished = currentJob.isPublished;
+        let finalNoteSuffix = '';
+
+        if (currentJob.verificationStatus === 'Cancelled') {
+          finalStatus = 'Cancelled';
+          finalPublished = false;
+        } else if (authoritativePreDeadlineExt) {
+          const recheck = verifyCandidateEvidence(
+            {
+              ...meta.entry.candidate,
+              extractedJob: {
+                ...meta.entry.candidate.extractedJob,
+                applicationEndDate: currentJob.applicationEndDate,
+              },
+            },
+            source,
+            now,
+            allowedHosts
+          );
+          finalStatus = recheck.verificationStatus;
+          finalPublished = recheck.isPublished;
+          finalNoteSuffix = `Effective deadline ${currentJob.applicationEndDate} verified from pre-deadline extension published ${authoritativePreDeadlineExt.amendmentPublicationDate} (original closing date: ${meta.originalEndDate}).`;
+        } else if (currentJob.applicationEndDate && currentJob.applicationEndDate >= today) {
+          finalStatus = 'Pending Verification';
+          finalPublished = false;
+          finalNoteSuffix = `Extended deadline (${currentJob.applicationEndDate}) applied in same batch, but extension publication date is missing or after original closing date (${meta.originalEndDate}); held Pending Verification for manual review.`;
+        } else {
+          finalStatus = 'Expired';
+          finalPublished = false;
+          finalNoteSuffix = `Application closing date (${currentJob.applicationEndDate || meta.originalEndDate}) has already passed (IST).`;
         }
 
-        // New notification candidate
-        const decision = verifyCandidateEvidence(candidate, source, now, allowedHosts);
-        candidate.verificationStatus = decision.verificationStatus;
-        candidate.verificationNotes = pdfNote ? [...decision.reasons, pdfNote] : decision.reasons;
-
-        const jobRecord = materializeJobRecord(
-          candidate,
-          source,
-          {
-            ...decision,
-            reasons: candidate.verificationNotes,
-          },
-          now
-        );
-        await repository.upsertJob(jobRecord, contentHash);
-        jobsById.set(jobRecord.id, jobRecord);
-        knownHashes.add(contentHash);
-        srcNew++;
-        newJobs++;
-
-        if (decision.verificationStatus === 'Verified Official Notification') {
+        const finalizedJob: JobNotification = {
+          ...currentJob,
+          verificationStatus: finalStatus,
+          recruitmentStatus:
+            finalStatus === 'Expired'
+              ? 'Closed'
+              : finalStatus === 'Cancelled'
+              ? 'Cancelled'
+              : 'Active',
+          isPublished: finalPublished,
+          verificationNotes: mergeVerificationNotes(currentJob.verificationNotes ?? '', finalNoteSuffix, 1000),
+          updatedAt: now.toISOString(),
+        };
+        if (!dryRun) {
+          await repository.upsertJob(finalizedJob, meta.entry.contentHash);
+        }
+        jobsById.set(finalizedJob.id, finalizedJob);
+        if (finalStatus === 'Verified Official Notification') {
           srcVerified++;
           verifiedJobs++;
-          events.push({
-            eventId: `new-${jobRecord.id}`,
-            type: 'new_verified_job',
-            jobId: jobRecord.id,
-            jobTitle: jobRecord.title,
-            shortOrg: jobRecord.shortOrg,
-            summary: `Officially verified notification published (${jobRecord.advtNumber || jobRecord.sourceId}).`,
-            officialUrl: jobRecord.officialUrl,
-            date: today,
-          });
         } else {
           srcPending++;
           pendingJobs++;
@@ -1046,9 +1917,10 @@ export async function runDiscoveryPipeline(
         warnings: runWarnings.length > 0 ? runWarnings : undefined,
         detailPagesFetched: discovery.detailPagesFetched,
       };
-      await repository.recordScanRun(run);
-      runs.push(run);
+      await recordRun(run);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected scanner error.';
+      bumpError(classifyScannerError(msg));
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
@@ -1060,10 +1932,9 @@ export async function runDiscoveryPipeline(
         newNoticesFound: 0,
         corrigendaDetected: 0,
         duplicatesSkipped: 0,
-        errorMessage: err instanceof Error ? err.message : 'Unexpected scanner error.',
+        errorMessage: msg,
       };
-      await repository.recordScanRun(run);
-      runs.push(run);
+      await recordRun(run);
     }
   }
 
@@ -1071,14 +1942,18 @@ export async function runDiscoveryPipeline(
   const allJobs = Array.from(jobsById.values());
   const sweep = sweepExpiredJobs(allJobs, now);
   for (const expiredJob of sweep.updated) {
-    await repository.upsertJob(expiredJob, '');
+    if (!dryRun) {
+      await repository.upsertJob(expiredJob, '');
+    }
     jobsById.set(expiredJob.id, expiredJob);
   }
   events.push(...sweep.events);
 
-  // Generate & persist deduplicated personalized daily alerts if repository supports user storage
+  // Generate traceable match records and deduplicated personalized daily alerts
   let alertsCreated = 0;
   let createdAlerts: DailyUserAlert[] = [];
+  let matchRecords: MatchRecord[] = [];
+  let fcmReport: FcmDeliveryReport | undefined;
   let alertStats: AlertGenerationStats = {
     totalGenerated: 0,
     newMatches: 0,
@@ -1099,34 +1974,77 @@ export async function runDiscoveryPipeline(
         ).saveUserAlertsWithCreated.bind(repository)
       : null;
 
-  if (repository.listRegisteredUsers && (saveWithCreated || repository.saveUserAlerts)) {
+  if (repository.listRegisteredUsers) {
     const users = await repository.listRegisteredUsers();
-    const generated = generateDailyUserAlerts(users, Array.from(jobsById.values()), events, now);
+    const currentJobs = Array.from(jobsById.values());
+    matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
+    const generated = generateDailyUserAlerts(users, currentJobs, events, now);
     alertStats = generated.stats;
-    if (saveWithCreated) {
+
+    if (dryRun) {
+      alertsCreated = 0;
+      createdAlerts = generated.alerts;
+    } else if (saveWithCreated) {
       const persisted = await saveWithCreated(generated.alerts);
       alertsCreated = persisted.savedCount;
       createdAlerts = persisted.createdAlerts;
     } else if (repository.saveUserAlerts) {
       alertsCreated = await repository.saveUserAlerts(generated.alerts);
     }
+
+    if (options.fcmDispatcher && createdAlerts.length > 0) {
+      fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+    }
   }
 
+  const completedAt = new Date().toISOString();
+  const sourcesSkipped = runs.filter((r) => r.status === 'skipped_policy').length;
+  const sourcesAttempted = runs.length - sourcesSkipped;
+  const sourcesSucceeded = runs.filter((r) => r.status === 'success' || r.status === 'partial').length;
+  const sourcesFailed = runs.filter((r) => r.status === 'failed' || r.status === 'blocked_access').length;
+
   const summary: PipelineSummary = {
+    executionId,
+    dryRun,
     startedAt,
-    completedAt: new Date().toISOString(),
+    completedAt,
+    durationMs: Math.max(0, Date.now() - wallStartMs),
     runs,
+    sourcesAttempted,
+    sourcesSucceeded,
+    sourcesFailed,
+    sourcesSkipped,
+    skippedSourceReasons,
+    fetchesSucceeded,
+    fetchesFailed,
+    extractionsAttempted,
+    extractionsSucceeded,
+    extractionsFailed,
+    retriesTotal,
+    rateLimitWaits: rateLimiter.waitCount,
+    errorClassifications,
     newJobs,
     verifiedJobs,
     pendingJobs,
+    rejectedJobs,
     updatedJobs,
     duplicatesSkipped,
     blockedSources,
     expiredCount: sweep.updated.length,
     events,
+    matchRecords,
     alertsCreated,
     alertStats,
+    fcmReport,
     pdfStats,
+    amendmentRecords: Array.from(amendmentMap.values()),
+    pendingAmendments: Array.from(amendmentMap.values()).filter(
+      (a) => a.linkStatus === 'unresolved_parent_pending' && !a.appliedToParent
+    ),
+    ambiguousAmendments: Array.from(amendmentMap.values()).filter(
+      (a) => a.linkStatus === 'ambiguous_multiple_parents'
+    ),
+    originalSnapshots: Array.from(originalSnapshotMap.values()),
   };
 
   if (options.onAlertsSaved) {

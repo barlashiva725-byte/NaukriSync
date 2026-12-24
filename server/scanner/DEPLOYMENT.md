@@ -11,20 +11,19 @@
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| Domain allowlist, redirect checks, `robots.txt`, rate limiter, CAPTCHA/login blocker | **Implemented & unit-tested** | `server/scanner/compliance.ts` |
-| Official RSS/Atom, JSON API & HTML notice parsers | **Implemented & unit-tested** | `server/scanner/feedParser.ts` (not yet verified live against all portals) |
-| Official source registry adapter | **Implemented & unit-tested** | `server/scanner/sourceRegistry.ts` — **36 real official portals**; **8 `Permitted HTML`**, **27 active `Manual PDF Review`**, **1 inactive**, **0 RSS/API `feedUrl`s** yet |
-| Real PDF text extraction (`unpdf`) | **Implemented & unit-tested** | `server/scanner/pdfExtractor.ts` — extracts selectable text, rejects non-PDF/oversized files, flags scanned image PDFs for review |
-| Evidence-backed deterministic extractor & optional Gemini fallback | **Implemented & unit-tested** | `server/scanner/extractor.ts` — AI-assisted fields never auto-verify |
-| Strict verifier, dedup, corrigendum, cancellation & expiration sweep | **Implemented & unit-tested** | `server/scanner/verifier.ts` — validates real calendar dates, `start <= end`, URL lengths, and official evidence URLs |
-| Cloud Run / HTTP handler with fail-closed auth & overlap lock | **Implemented & unit-tested** | `server/scanner/cloudRunHandler.ts` — **not** mounted or deployed yet |
-| Batch eligibility matching & deduplicated daily alert generator | **Implemented & unit-tested** | `server/scanner/matchingService.ts` — in-memory only until wired to Firestore |
-| `FirestoreScannerRepository` (`firebase-admin`) | **BLOCKED (Starter Tier)** | Not implemented as active runtime code — requires IAM + Blaze project |
-| Live Firestore `Timestamp` conversion & `jobHashes` collection | **BLOCKED (Starter Tier)** | `materializeJobRecord()` uses ISO strings for storage-agnostic compatibility; adapter below converts to `Timestamp` |
-| Persisted in-app alert delivery (`/users/{uid}/notifications`) | **NOT IMPLEMENTED** | Frontend (`NotificationsView.tsx`) currently computes alerts client-side; `firestore.rules` has no `/users/{uid}/notifications` rule yet |
-| Email / Push (FCM) notification delivery | **NOT IMPLEMENTED** | No FCM or transactional email provider configured yet |
-| Cloud Run / Functions v2 deployment & `Dockerfile` | **BLOCKED (Starter Tier)** | Requires user-owned project with billing + APIs enabled |
-| Cloud Scheduler (`0 18 * * *`, `Asia/Kolkata`) | **BLOCKED (Starter Tier)** | Requires deployed Cloud Run URL + invoker service account |
+| Domain allowlist, redirect checks, `robots.txt`, rate limiter, CAPTCHA/login blocker | **Implemented & unit-tested** | `server/scanner/compliance.ts` (strict exact per-source hostname allowlist, fail-closed `robots.txt`, per-host rate limiter) |
+| DNS rebinding protection & socket-pinned strict TLS HTTP client | **Implemented & unit-tested** | `server/scanner/networkGuard.ts` (IPv4/IPv6 non-public range blocking, socket `lookup` pinning, TLS 1.2+ with `rejectUnauthorized: true`, streaming byte cap) |
+| Official RSS/Atom, JSON API, HTML & two-hop portal adapters | **Implemented & unit-tested** | `server/scanner/feedParser.ts`, `server/scanner/adapters/` |
+| Official source registry adapter | **Implemented & unit-tested** | `server/scanner/sourceRegistry.ts` — **36 curated portals**, **2 verified RSS `feedUrl`s** (`src-upsc`, `src-rbi`), **13 automatable**, **22 active `Manual PDF Review`**, **1 inactive** |
+| Real PDF text extraction (`unpdf`) | **Implemented & unit-tested** | `server/scanner/pdfExtractor.ts` — streaming size cap, `%PDF-` magic header, page/text caps, DNS pinning |
+| Evidence-backed deterministic extractor & optional Gemini fallback | **Implemented & unit-tested** | `server/scanner/extractor.ts` — untrusted-text sanitization, bounded retries/timeout, never auto-verifies AI fields |
+| Strict verifier, dedup, corrigendum, cancellation & expiration sweep | **Implemented & unit-tested** | `server/scanner/verifier.ts` — strict calendar dates, `start <= end`, official evidence URLs |
+| Cloud Run HTTP handler & entrypoint | **Implemented & unit-tested (NOT deployed)** | `server/scanner/cloudRunHandler.ts`, `cloudRunEntrypoint.ts` — fail-closed bearer auth, strict body validation, `409` overlap lock, `429` cooldown, `504` timeout guard, structured JSON logs, graceful shutdown timeout |
+| Batch eligibility matching & deduplicated daily alert generator | **Implemented & unit-tested** | `server/scanner/matchingService.ts` — reuses `src/utils/eligibility.ts` |
+| `FirestoreScannerRepository` (Admin-SDK-compatible injectable adapter) | **Implemented with mock tests (NOT live)** | `server/scanner/firestoreScannerRepository.ts` — zero `firebase-admin` imports while on Starter Tier; bounded transient retries, atomic batches, chunked token deletes, partial-failure isolation |
+| `FcmNotificationDispatcher` (dry-run by default) | **Implemented with mock tests (DISABLED)** | `server/scanner/fcmDelivery.ts` — status gating, dedup, preferences, transient retries, PII scrubbing, chunked 500-token sends, honest `disabled_dry_run` reporting |
+| Persisted in-app alert delivery (`/users/{uid}/notifications`) | **NOT APPLIED** | Proposed rules in `PROPOSED_firestore.rules.patch.md` — live `firestore.rules` untouched |
+| Cloud Run / Functions v2 deployment & Cloud Scheduler (`0 18 * * *`, `Asia/Kolkata`) | **BLOCKED (Starter Tier)** | Requires user-owned Blaze project with IAM + billing + APIs enabled |
 
 ---
 
@@ -59,7 +58,7 @@
 
 ## 3. Production `FirestoreScannerRepository` Adapter (For Upgraded Project Only)
 
-After upgrading out of Starter Tier, install `firebase-admin` and `google-auth-library` in the dedicated Cloud Run deployment package (not inside the Starter Tier frontend app), and implement the `ScannerRepository` contract:
+> **Blaze Bootstrap Note:** `server/scanner/firestoreScannerRepository.ts`, `server/scanner/fcmDelivery.ts`, `server/scanner/cloudRunHandler.ts`, and `server/scanner/cloudRunEntrypoint.ts` are already implemented against injectable interfaces (zero `firebase-admin` imports in Starter Tier). After upgrading out of Starter Tier, install `firebase-admin` and `google-auth-library` in the dedicated Cloud Run deployment package, add `server/scanner/blazeBootstrap.ts`, and wire the Admin Firestore / Messaging instances into the existing classes.
 
 ```ts
 // Run ONLY in your upgraded Blaze / Cloud Run deployment.
@@ -249,8 +248,9 @@ gcloud scheduler jobs create http sarkaripath-daily-discovery \
 
 ## 6. Operational Rollout Checklist
 
-1. Seed `/sources` from `src/data/officialSources.ts` and test each of the 8 `Permitted HTML` sources one at a time for `robots.txt` rules, JS-only rendering, and CAPTCHA gates.
+1. Seed `/sources` from `src/data/officialSources.ts` and test each automatable source one at a time for `robots.txt` rules, DNS resolution, JS-only rendering, and CAPTCHA gates.
 2. Add official RSS/JSON `feedUrl`s wherever a government portal provides one.
-3. For notification delivery beyond in-app alerts, integrate Firebase Cloud Messaging (web push) or a verified transactional email provider (storing credentials in Secret Manager) inside `onRunComplete`.
+3. For notification delivery beyond in-app alerts, wire `FcmNotificationDispatcher` with `enabled: true` only after verifying job status lookup, user preference storage, and token cleanup on your upgraded Blaze project.
 4. Monitor `/scanRuns` and `Pending Verification` records for the first 7 days before enabling broader automation.
 5. Keep `src/components/NotificationsView.tsx` showing honest scanner status until daily runs are live and verified.
+6. Set Cloud Run `--concurrency=1`, `--max-instances=1`, `--timeout=540`, and pass `minIntervalBetweenRunsMs` and `maxRunDurationMs` (`<= 480000`) to `startCloudRunServer()`.

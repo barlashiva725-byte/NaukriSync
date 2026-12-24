@@ -13,8 +13,10 @@ import type { RawFeedItem, ScanSourceRecord } from '../scannerConfig';
 import { createGenericFeedAdapter } from './genericFeedAdapter';
 import { createTwoHopHtmlAdapter } from './twoHopHtmlAdapter';
 import {
+  isLegitimateEmptyNoticePage,
   makeEmptyAdapterResult,
   validateFeedXmlContent,
+  validatePortalHtmlContent,
   type AdapterDiscoveryResult,
   type AdapterExecutionContext,
   type SourceAdapter,
@@ -43,8 +45,11 @@ export function isRbiRecruitmentNotice(item: RawFeedItem): boolean {
 const SBI_POSITIVE_NOTICE_RE =
   /\b(?:recruit(?:ment|ing)?|advt\.?|advertisements?|crpd|sco|specialist\s+cadre|corrigend(?:um|a)|addend(?:um|a)|engagement|openings?|vacanc(?:y|ies)|probationary\s+officers?|junior\s+associates?|clerks?|apprentices?|specialist\s+officers?|circle\s+based\s+officers?)\b/i;
 
-const SBI_NON_NOTICE_TITLE_OR_FILE_RE =
-  /(?:^|[/_.\s-])(?:biodata|ctc[\s_+-]*negotiation|interview[\s_+-]*form|call[\s_+-]*letter|mark[\s_+-]*sheet|information[\s_+-]*handout|handout|final[\s_+-]*results?|written[\s_+-]*results?|shortlist(?:ed)?|faqs?|press[\s_+-]*release|fee[\s_+-]*receipt|instruction(?:s)?[\s_+-]*manual)(?:$|[/_.\s-])/i;
+const SBI_NON_NOTICE_TOKEN_RE =
+  /\b(?:biodata|bio\s*data|ctc\s+negotiation|interview\s+form|interview\s+schedule|int\s+sch|call\s+letter|mark\s*sheet|information\s+handout|handout|final\s+results?|written\s+results?|results?|shortlist(?:ed)?|provisionally\s+selected|selection\s+list|merit\s+list|wait\s*list|faqs?|press\s+release|fee\s+receipt|instruction(?:s)?\s+manual|pre\s+examination\s+training|study\s*mat(?:erial)?|acquaint\s+yourself|booklet|admit\s+card)\b/i;
+
+const SBI_GENERIC_NON_PDF_LABEL_RE =
+  /^\s*(?:recruitment\s+results?(?:\s*&\s*archive)?|corrigend(?:um|a)(?:\s*\([^)]*\))*|archive|results?|download|view\s+all|click\s+here)\s*$/i;
 
 export function isSbiRecruitmentNotice(item: RawFeedItem): boolean {
   const urlPath = (() => {
@@ -54,14 +59,25 @@ export function isSbiRecruitmentNotice(item: RawFeedItem): boolean {
       return item.officialPdfUrl || item.officialUrl;
     }
   })();
-  const fileName = urlPath.split('/').pop() ?? '';
-  // Reject standalone non-notice files by filename OR titles that are purely non-notice documents
-  if (SBI_NON_NOTICE_TITLE_OR_FILE_RE.test(fileName)) return false;
-  if (/^\s*(?:download\s+)?(?:biodata|ctc\s+negotiation|interview\s+form|call\s+letter|mark\s*sheet|information\s+handout|results?|final\s+results?|shortlist|faqs?|press\s+release)\b/i.test(item.title)) {
+  // Extract PDF filename even in Liferay paths like /documents/.../file.pdf/<uuid>
+  const pdfSegmentMatch = /([^/]+\.pdf)(?:$|\/)/i.exec(urlPath);
+  const fileName = pdfSegmentMatch ? pdfSegmentMatch[1] : (urlPath.split('/').pop() ?? '');
+  const normalizedFileName = fileName.replace(/[_.+\-]+/g, ' ');
+  const normalizedTitle = (item.title ?? '').replace(/\s+/g, ' ').trim();
+
+  // Reject standalone non-notice files by normalized filename (handles JA_2026_RESULT, SCO_30_INT_SCH, etc.)
+  if (SBI_NON_NOTICE_TOKEN_RE.test(normalizedFileName)) return false;
+
+  // Reject generic archive/result labels or titles indicating post-application procedural docs
+  if (SBI_NON_NOTICE_TOKEN_RE.test(normalizedTitle) && !/\b(?:advt|advertisement|detailed\s+advt|corrigend)\b/i.test(normalizedFileName)) {
     return false;
   }
-  // Require positive recruitment intent (never accept arbitrary PDFs purely because they end in .pdf)
-  return SBI_POSITIVE_NOTICE_RE.test(`${item.title} ${fileName}`);
+  if (!item.officialPdfUrl && SBI_GENERIC_NON_PDF_LABEL_RE.test(normalizedTitle)) {
+    return false;
+  }
+
+  // Require positive recruitment intent (underscores normalized so Detailed_Advt_Eng.pdf matches!)
+  return SBI_POSITIVE_NOTICE_RE.test(`${normalizedTitle} ${normalizedFileName}`);
 }
 
 const INDIAPOST_POSITIVE_NOTICE_RE =
@@ -257,6 +273,74 @@ export const indiaPostAdapter: SourceAdapter = createGenericFeedAdapter('indiapo
 });
 
 /**
+ * Matches standalone post-application procedural documents (interview schedules,
+ * selection panels, results, admit cards, answer keys, merit lists, guidelines)
+ * that must NOT be treated as new recruitment advertisements.
+ *
+ * Intentionally avoids rejecting unfamiliar words or genuine recruitment
+ * advertisements that merely describe "interview" inside their selection process.
+ */
+const POST_APP_FILENAME_RE =
+  /(?:^|[/_.\s-])(?:(?:schedule|date|venue|notice)[\s_-]*(?:of|for)[\s_-]*(?:the[\s_-]*)?(?:interview|viva|skill[\s_-]*test|typing[\s_-]*test|trade[\s_-]*test|written[\s_-]*test|cbt|dv|document[\s_-]*verification)|(?:interview|viva|skill[\s_-]*test|typing[\s_-]*test|trade[\s_-]*test|dv|document[\s_-]*verification)[\s_-]*(?:schedule|list|call[\s_-]*letter|venue|date|result)|selection[\s_-]*panel|panels?(?:[\s_-]*(?:list|20\d{2}|\d{6,8}|of|for)|$)|selection[\s_-]*list|selected[\s_-]*candidates?|wait[\s_-]*list|waiting[\s_-]*list|merit[\s_-]*list|final[\s_-]*results?|written[\s_-]*results?|results?|shortlist(?:ed)?|admit[\s_-]*cards?|call[\s_-]*letters?|hall[\s_-]*tickets?|answer[\s_-]*keys?|score[\s_-]*cards?|cut[\s_-]*offs?|marks(?:[\s_-]*list|[\s_-]*sheet)?|ta[\s_-]*form|ta[\s_-]*claim|bio[\s_-]*data|attestation[\s_-]*form|declaration(?:[\s_-]*form)?|undertaking|proforma|syllabus|instructions|guidelines|hindi)(?:$|[/_.\s-])/i;
+
+const POST_APP_LABEL_RE =
+  /^\s*(?:download\s+|view\s+)?(?:schedule\s+of\s+(?:the\s+)?(?:interview|viva|skill\s+test|typing\s+test|trade\s+test|written\s+test|cbt|document\s+verification|dv)|interview\s+(?:schedule|call\s+letter|date|venue|list|result)|(?:final\s+|provisional\s+|revised\s+)?selection\s+panel|(?:provisionally\s+)?(?:selected|shortlisted)\s+(?:panel|list|candidates?)|panel\s+(?:list|of\s+candidates|announcement|for\s+the\s+post|drawn)|selection\s+list|waiting\s+list|waitlist|merit\s+list|(?:final\s+|written\s+|cbt\s+|tier[\s-]*\w+\s+)?results?\b|shortlist(?:ed)?\b|admit\s+card|call\s+letter|hall\s+ticket|answer\s+key|score\s+card|cut[\s-]*off|marks(?:\s+list|\s+sheet)?\b|ta\s+(?:claim|form)\b|bio[\s-]*data|attestation\s+form|declaration\s+form|documents?\s+to\s+be\s+submitted|document\s+verification\s+schedule|dv\s+schedule|syllabus|instructions|guidelines|hindi\s+version)\b/i;
+
+const GENUINE_ADVT_PROTECT_RE =
+  /\b(?:advt\.?|advertisement|recruitment\s+(?:notice|notification|advt)|detailed\s+(?:notification|advertisement)|corrigend(?:um|a)|addend(?:um|a)|amendment|errata|extension\s+of\s+last\s+date)\b/i;
+
+const MID_TITLE_POST_APP_RE =
+  /\b(?:download\s+(?:skill\s+test\s+|written\s+test\s+|cbt\s+)?admit\s+card|admit\s+card\s+for\s+(?:shortlisted|written|cbt|skill|interview)|response\s+sheets?\s+for\s+(?:the\s+)?(?:cbt|written|exam)|redressal\s+of\s+objections?|skill\s+test\s+admit\s+card|list\s+of\s+provisionally\s+selected\s+candidates|is\s+scheduled\s+on\s+\d{1,2}\s*(?:st|nd|rd|th)?\s+[a-z]+\s+20\d{2})\b/i;
+
+export function isNonRecruitmentDocumentLabel(labelOrFilename: string): boolean {
+  const cleaned = (labelOrFilename ?? '').trim();
+  if (!cleaned) return false;
+  if (POST_APP_LABEL_RE.test(cleaned)) return true;
+  if (MID_TITLE_POST_APP_RE.test(cleaned) && !/\b(?:corrigend(?:um|a)|extension\s+of\s+last\s+date|invites?\s+online)\b/i.test(cleaned)) {
+    return true;
+  }
+  if (POST_APP_FILENAME_RE.test(cleaned) && !GENUINE_ADVT_PROTECT_RE.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
+export function isIsroRecruitmentPdf(pdf: { url: string; label: string }): boolean {
+  const fileName = (() => {
+    try {
+      const path = decodeURIComponent(new URL(pdf.url).pathname);
+      return path.split('/').pop() ?? '';
+    } catch {
+      return pdf.url.split('/').pop() ?? '';
+    }
+  })();
+  const label = (pdf.label ?? '').trim();
+
+  // Standalone procedural filenames (e.g. Panel_21122026.pdf, Schedule_of_Interview_17112026.pdf,
+  // Bio_Data_Updated_17112026.pdf, result_group_iii.pdf) are rejected even if the page mentions "Recruitment".
+  if (POST_APP_FILENAME_RE.test(fileName)) return false;
+
+  // Reject labels that clearly start as post-application procedural documents.
+  if (POST_APP_LABEL_RE.test(label)) return false;
+
+  // Explicit check for compound labels while sparing genuine ads/corrigenda mentioning "interview" in criteria.
+  if (
+    /\b(?:schedule\s+of\s+interview|interview\s+schedule|selection\s+panel|panel\s+for\s+the\s+post|final\s+selection\s+list|provisionally\s+selected|admit\s+card|hall\s+ticket|call\s+letter|answer\s+key|merit\s+list|wait[\s-]*list|written\s+test\s+result|final\s+result|bio[\s-]*data\s+form)\b/i.test(
+      label
+    ) &&
+    !GENUINE_ADVT_PROTECT_RE.test(label)
+  ) {
+    return false;
+  }
+
+  // Never reject unfamiliar genuine recruitment titles when they aren't procedural docs.
+  return true;
+}
+
+/** Shared official PDF filter reused by two-hop portal adapters (ISRO, CSIR, etc.). */
+export const isRecruitmentNoticePdf = isIsroRecruitmentPdf;
+
+/**
  * Two-hop official portal adapters verified HTTP 200 on 2026-12-22.
  */
 export const isroAdapter = createTwoHopHtmlAdapter({
@@ -265,56 +349,323 @@ export const isroAdapter = createTwoHopHtmlAdapter({
   detailUrlPattern:
     /(?:Recruitment|ICRB|URSC|VSSC|SHAR|NRSC|NESAC|DOS|LPSC|IPRC|SAC)[^/?#]*\.html$/i,
   listingItemFilter: (item) =>
-    !/policy|about|archive|faq|result|answerkey/i.test(`${item.title} ${item.officialUrl}`) &&
+    !/policy|about|archive|faq|result|answerkey|selection\s+panel|panel\s+for\s+the\s+post|schedule\s+of\s+interview|interview\s+schedule|bio[\s_-]*data/i.test(
+      `${item.title} ${item.officialUrl}`
+    ) &&
     (Boolean(item.officialPdfUrl) ||
       /(?:Recruitment|ICRB|URSC|VSSC|SHAR|NRSC|NESAC|DOS|LPSC|IPRC|SAC)[^/?#]*\.html$/i.test(
         item.officialUrl
       )),
-  detailPdfFilter: (pdf) =>
-    !/(?:^|[/_.-])(?:answer[\s_-]*key|shortlist|result|syllabus|instructions|guidelines|hindi)(?:$|[/_.-])/i.test(
-      `${pdf.label} ${pdf.url.split('/').pop() ?? ''}`
-    ),
+  detailPdfFilter: isIsroRecruitmentPdf,
   maxDetailPages: 8,
   maxPdfsPerDetailPage: 20, // ICRB_Recruitment13.html hosts 16 official PDFs
 });
 
-export const ibpsAdapter = createTwoHopHtmlAdapter({
+/**
+ * Verified official IBPS CRP entry points on the already-allowlisted hostname `www.ibps.in`
+ * (discovered in the 2026-12-24 Phase 4.13 live read-only audit; `/index.php/recruitment/`
+ * is only a summary page, whereas `/index.php/crp-updates/` lists active CRP notifications
+ * and links directly to PO/MT, Specialist Officer, CSA/Clerk, and RRB tracks).
+ */
+export const IBPS_CRP_UPDATES_URL = 'https://www.ibps.in/index.php/crp-updates/';
+export const IBPS_CRP_SECTION_URLS: readonly string[] = [
+  'https://www.ibps.in/index.php/regional-rural-bank/',
+  'https://www.ibps.in/index.php/clerical-cadre/',
+  'https://www.ibps.in/index.php/management-trainees/',
+  'https://www.ibps.in/index.php/specialist-officers/',
+];
+
+const IBPS_DETAIL_SLUG_RE =
+  /\/index\.php\/(?!recruitment\/?$|home\/?$|faq|about|contact|mock|crp-updates\/?$|policies|tenders|careers)(?:crp|common-recruitment|recruitment-|management-trainees-|specialist-officers-|clerical-cadre-|regional-rural-bank-|so-|po-|clerk-|rrb-)[^/?#]*/i;
+
+const IBPS_NON_RECRUITMENT_RE =
+  /\b(?:tender|license|renewal|faq|mock[\s-]*test|score\s*card|result|response\s+sheet|archive)\b/i;
+
+const ibpsTwoHop = createTwoHopHtmlAdapter({
   adapterId: 'ibps-two-hop',
   sourceIds: ['src-ibps'],
-  detailUrlPattern: /\/index\.php\/(?!recruitment\/?$|faq|about|contact|mock)(?:crp|common-recruitment|recruitment-|so-|po-|clerk-|rrb-)[^/?#]*/i,
-  listingItemFilter: (item) =>
-    !/\/index\.php\/recruitment\/?$|faq|mock[\s-]*test|about|contact|calendar/i.test(
-      `${item.title} ${item.officialUrl}`
-    ) &&
-    (Boolean(item.officialPdfUrl) ||
-      /\b(?:crp|po|clerk|so|rrb|specialist|recruitment|advt|corrigend|notification)\b/i.test(
-        `${item.title} ${item.officialUrl}`
-      )),
+  detailUrlPattern: IBPS_DETAIL_SLUG_RE,
+  listingItemFilter: (item) => {
+    const combined = `${item.title} ${item.officialUrl} ${item.officialPdfUrl}`;
+    if (/\/index\.php\/(?:recruitment|home|crp-updates)\/?$|\/about|\/contact|\/calendar|\/tenders/i.test(item.officialUrl)) {
+      return false;
+    }
+    if (IBPS_NON_RECRUITMENT_RE.test(combined) && !/\b(?:corrigend|detailed[\s_-]*notification|advt)\b/i.test(combined)) {
+      return false;
+    }
+    if (/annexure/i.test(item.officialPdfUrl) && !/\b(?:corrigend|detailed[\s_-]*notification)\b/i.test(item.officialPdfUrl)) {
+      return false;
+    }
+    return (
+      Boolean(item.officialPdfUrl) ||
+      IBPS_DETAIL_SLUG_RE.test(item.officialUrl) ||
+      /\b(?:crp|po|clerk|csa|so|rrb|specialist|management-trainees|recruitment|advt|corrigend|notification)\b/i.test(
+        combined
+      )
+    );
+  },
+  detailPdfFilter: (pdf) =>
+    isRecruitmentNoticePdf(pdf) &&
+    !/\b(?:tender|red\s*hat|license|annexure)\b/i.test(`${pdf.label} ${pdf.url}`),
   maxDetailPages: 6,
   maxPdfsPerDetailPage: 6,
 });
 
-export const uppscAdapter = createTwoHopHtmlAdapter({
+export const ibpsAdapter: SourceAdapter = {
+  adapterId: 'ibps-two-hop',
+  canHandle: (source: ScanSourceRecord) => source.sourceId === 'src-ibps',
+  async discover(
+    source: ScanSourceRecord,
+    ctx: AdapterExecutionContext
+  ): Promise<AdapterDiscoveryResult> {
+    const primary = await ibpsTwoHop.discover(source, ctx);
+    const shouldCheckCrpHub =
+      /\/index\.php\/recruitment\/?$/i.test(source.officialRecruitmentPage) &&
+      isAllowedOfficialUrl(IBPS_CRP_UPDATES_URL, ctx.allowedHostnames);
+    if (!shouldCheckCrpHub) return primary;
+
+    const crpHub = await ibpsTwoHop.discover(
+      { ...source, officialRecruitmentPage: IBPS_CRP_UPDATES_URL },
+      ctx
+    );
+    const combined = dedupeItemsByUrl([...crpHub.items, ...primary.items], ctx.maxNoticesPerSource);
+    return makeEmptyAdapterResult('ibps-two-hop', {
+      items: combined,
+      blockedReason: primary.blockedReason || crpHub.blockedReason,
+      policySkippedReason: combined.length === 0 ? (crpHub.policySkippedReason || primary.policySkippedReason) : undefined,
+      layoutDrift: combined.length === 0 && primary.layoutDrift && crpHub.layoutDrift,
+      healthIssue: combined.length === 0 ? (crpHub.healthIssue || primary.healthIssue) : null,
+      warnings: [...primary.warnings, ...crpHub.warnings],
+      detailPagesFetched: primary.detailPagesFetched + crpHub.detailPagesFetched,
+    });
+  },
+};
+
+function decodeHtmlSimple(raw: string): string {
+  return raw
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseDmyToIsoStrict(raw: string): string | undefined {
+  const m = /\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d{2})\b/.exec(raw);
+  if (!m) return undefined;
+  const d = Number(m[1]);
+  const mo = Number(m[2]);
+  const y = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return undefined;
+  }
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/**
+ * Deterministically parses server-rendered UPPSC `GridView1` rows from
+ * `https://uppsc.up.nic.in/CandidatePages/Notifications.aspx`.
+ * Keeps `officialPdfUrl: ''` when `View_Advertisement.aspx?ID=...` redirects to `/default.aspx`
+ * (never bypasses session/auth; records stay `Pending Verification`).
+ */
+export function parseUppscNotificationRows(
+  html: string,
+  baseUrl: string,
+  allowedHostnames: ReadonlySet<string>
+): RawFeedItem[] {
+  const items: RawFeedItem[] = [];
+  const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRe.exec(html)) !== null) {
+    const rowHtml = rowMatch[1];
+    if (!/Lbl_Exam_Name|Lbl_Adv_number/i.test(rowHtml)) continue;
+
+    const extractSpan = (idSuffix: string): string => {
+      const re = new RegExp(`<span\\b[^>]*id=["'][^"']*${idSuffix}["'][^>]*>([\\s\\S]*?)<\\/span>`, 'i');
+      const m = re.exec(rowHtml);
+      return m ? decodeHtmlSimple(m[1]) : '';
+    };
+
+    const examName = extractSpan('Lbl_Exam_Name');
+    const advtNumber = extractSpan('Lbl_Adv_number');
+    const advtDate = parseDmyToIsoStrict(extractSpan('Lbl_adv_date'));
+    const startDate = parseDmyToIsoStrict(extractSpan('Lbl_Gazette_Date'));
+    const lastDate = parseDmyToIsoStrict(extractSpan('Lbl_ApplicationFormRegistration_LastDate'));
+    if (!examName || examName.length < 5) continue;
+
+    const linkMatch = /href=["']([^"']*View_Advertisement\.aspx\?[^"']+)["']/i.exec(rowHtml);
+    let officialUrl = baseUrl;
+    if (linkMatch) {
+      try {
+        const resolved = new URL(linkMatch[1].replace(/&amp;/gi, '&'), baseUrl).toString();
+        if (isAllowedOfficialUrl(resolved, allowedHostnames)) officialUrl = resolved;
+      } catch {
+        // Keep baseUrl on malformed href
+      }
+    }
+
+    const summaryParts = [
+      examName,
+      advtNumber ? `Advt. No. ${advtNumber}` : '',
+      startDate ? `Application Start Date: ${startDate}` : '',
+      lastDate ? `Application Last Date: ${lastDate}` : '',
+    ].filter(Boolean);
+
+    items.push({
+      sourceId: 'src-uppsc',
+      title: examName.slice(0, 220),
+      officialUrl,
+      officialPdfUrl: '',
+      publicationDate: advtDate,
+      advtNumberHint: advtNumber || undefined,
+      summaryText: summaryParts.join(' | '),
+      rawContent: summaryParts.join('\n'),
+      structuredPayload: {
+        advtNumber: advtNumber || undefined,
+        publicationDate: advtDate,
+        applicationStartDate: startDate,
+        applicationEndDate: lastDate,
+      },
+      extractionSource: 'permitted_html',
+    });
+  }
+  return items;
+}
+
+const uppscTwoHop = createTwoHopHtmlAdapter({
   adapterId: 'uppsc-two-hop',
   sourceIds: ['src-uppsc'],
   detailUrlPattern: /View_Advertisement\.aspx\?ID=/i,
   allowDetailHrefPattern: /View_Advertisement\.aspx\?ID=/i,
   listingItemFilter: (item) =>
     Boolean(item.officialPdfUrl) || /View_Advertisement\.aspx\?ID=/i.test(item.officialUrl),
+  detailPdfFilter: isRecruitmentNoticePdf,
   maxDetailPages: 8,
   maxPdfsPerDetailPage: 4,
 });
+
+export const uppscAdapter: SourceAdapter = {
+  adapterId: 'uppsc-two-hop',
+  canHandle: (source: ScanSourceRecord) => source.sourceId === 'src-uppsc',
+  async discover(
+    source: ScanSourceRecord,
+    ctx: AdapterExecutionContext
+  ): Promise<AdapterDiscoveryResult> {
+    const targetUrl = source.officialRecruitmentPage;
+    if (!isAllowedOfficialUrl(targetUrl, ctx.allowedHostnames)) {
+      return makeEmptyAdapterResult('uppsc-two-hop', {
+        policySkippedReason: `Source URL rejected by exact per-source domain allowlist: ${targetUrl}`,
+      });
+    }
+    const prep = await ctx.prepareRequest(targetUrl);
+    if (!prep.allowed) {
+      return makeEmptyAdapterResult('uppsc-two-hop', {
+        policySkippedReason: prep.reason || `Blocked by robots.txt for ${targetUrl}`,
+      });
+    }
+    const listingRes = await ctx.fetchText(targetUrl);
+    if (listingRes.blockedReason) {
+      return makeEmptyAdapterResult('uppsc-two-hop', { blockedReason: listingRes.blockedReason });
+    }
+    if (listingRes.status >= 400) {
+      return makeEmptyAdapterResult('uppsc-two-hop', {
+        httpErrorStatus: listingRes.status,
+        healthIssue: 'http_error',
+        warnings: [`UPPSC listing returned HTTP ${listingRes.status}.`],
+      });
+    }
+    const contentCheck = validatePortalHtmlContent(listingRes.body, source);
+    if (!contentCheck.ok) {
+      return makeEmptyAdapterResult('uppsc-two-hop', {
+        layoutDrift: true,
+        healthIssue: contentCheck.issue,
+        warnings: contentCheck.reason ? [contentCheck.reason] : [],
+      });
+    }
+
+    const rowItems = parseUppscNotificationRows(
+      listingRes.body,
+      listingRes.url || targetUrl,
+      ctx.allowedHostnames
+    );
+    if (rowItems.length > 0) {
+      const warnings: string[] = [];
+      let detailPagesFetched = 0;
+      const cap = Math.min(4, ctx.maxDetailPagesPerRun);
+      for (const item of rowItems) {
+        if (!/View_Advertisement\.aspx\?ID=/i.test(item.officialUrl) || detailPagesFetched >= cap) continue;
+        const dPrep = await ctx.prepareRequest(item.officialUrl);
+        if (!dPrep.allowed) {
+          warnings.push(`Skipped UPPSC detail page due to robots.txt/policy: ${item.officialUrl}`);
+          continue;
+        }
+        detailPagesFetched++;
+        try {
+          const dRes = await ctx.fetchText(item.officialUrl);
+          if (dRes.url && /\/default\.aspx/i.test(dRes.url)) {
+            warnings.push(`UPPSC detail link redirected to homepage (/default.aspx); PDF unavailable without session: ${item.officialUrl}`);
+            continue;
+          }
+          if (dRes.status >= 300 && dRes.status < 400) {
+            warnings.push(`UPPSC detail link returned HTTP ${dRes.status} redirect; keeping row metadata pending verification.`);
+            continue;
+          }
+          if (dRes.status >= 400 || dRes.blockedReason) {
+            warnings.push(`UPPSC detail link unavailable (HTTP ${dRes.status}${dRes.blockedReason ? ` / ${dRes.blockedReason}` : ''}).`);
+            continue;
+          }
+          const pdfMatches = Array.from(dRes.body.matchAll(/href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/gi));
+          for (const pm of pdfMatches) {
+            try {
+              const resolvedPdf = new URL(pm[1].replace(/&amp;/gi, '&'), dRes.url || item.officialUrl).toString();
+              if (
+                isAllowedOfficialUrl(resolvedPdf, ctx.allowedHostnames) &&
+                isRecruitmentNoticePdf({ url: resolvedPdf, label: item.title })
+              ) {
+                item.officialPdfUrl = resolvedPdf;
+                break;
+              }
+            } catch {
+              // Skip malformed PDF link
+            }
+          }
+        } catch (err) {
+          warnings.push(`UPPSC detail fetch failed: ${err instanceof Error ? err.message : 'unknown error'}`);
+        }
+      }
+      return makeEmptyAdapterResult('uppsc-two-hop', {
+        items: rowItems.slice(0, ctx.maxNoticesPerSource),
+        warnings,
+        detailPagesFetched,
+      });
+    }
+
+    if (isLegitimateEmptyNoticePage(listingRes.body)) {
+      return makeEmptyAdapterResult('uppsc-two-hop', { items: [] });
+    }
+    return await uppscTwoHop.discover(source, ctx);
+  },
+};
 
 export const keralaPscAdapter = createTwoHopHtmlAdapter({
   adapterId: 'keralapsc-two-hop',
   sourceIds: ['src-keralapsc'],
   detailUrlPattern: /\/(?:category-no|notifications\/(?!page\b|archive\b)[^/?#]+)/i,
   listingItemFilter: (item) =>
-    !/\/notifications\/?$|\/notifications\?page=|\/archive|\/faq/i.test(item.officialUrl) &&
+    !/\/notifications\/?$|\/notifications\?page=|\/archive|\/faq|\/result|\/rank[-_ ]?list|\/shortlist|\/interview|\/admit[-_ ]?card|\/hall[-_ ]?ticket/i.test(
+      item.officialUrl
+    ) &&
+    !isNonRecruitmentDocumentLabel(item.title) &&
     (Boolean(item.officialPdfUrl) ||
       /\b(?:category\s*no|notification|advt|recruitment|corrigend|vacanc)\b/i.test(
         `${item.title} ${item.officialUrl}`
       )),
+  detailPdfFilter: isRecruitmentNoticePdf,
   maxDetailPages: 8,
   maxPdfsPerDetailPage: 6,
 });
@@ -329,6 +680,7 @@ export const csirAdapter = createTwoHopHtmlAdapter({
       /\b(?:advt|recruit|scientist|technical|officer|assistant|vacanc|corrigend|notification)\b/i.test(
         item.title
       )),
+  detailPdfFilter: isRecruitmentNoticePdf,
   maxDetailPages: 6,
   maxPdfsPerDetailPage: 6,
 });

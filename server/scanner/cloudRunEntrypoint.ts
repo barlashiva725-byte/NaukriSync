@@ -10,7 +10,11 @@
  */
 
 import express, { type Express } from 'express';
-import { createDiscoveryHttpHandler, createHealthHandler } from './cloudRunHandler';
+import {
+  createDiscoveryHttpHandler,
+  createHealthHandler,
+  type StructuredLogEntry,
+} from './cloudRunHandler';
 import type { FcmNotificationDispatcher } from './fcmDelivery';
 import type { DailyUserAlert, ScannerRepository } from './scannerConfig';
 import type { PipelineSummary } from './scannerService';
@@ -27,12 +31,28 @@ export interface CloudRunServerConfig {
   ) => Promise<void> | void;
   fetchFn?: typeof fetch;
   port?: number;
+  minIntervalBetweenRunsMs?: number;
+  maxRunDurationMs?: number;
+  shutdownTimeoutMs?: number;
+  log?: (entry: StructuredLogEntry) => void;
 }
 
 export function createCloudRunApp(config: CloudRunServerConfig): Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '16kb', strict: true }));
+
+  // Malformed JSON error handler (never leaks stack traces)
+  app.use((err: { type?: string } | undefined, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.parse.failed' || err?.type === 'entity.too.large') {
+      res.status(err.type === 'entity.too.large' ? 413 : 400).json({
+        ok: false,
+        error: err.type === 'entity.too.large' ? 'Request payload too large.' : 'Invalid JSON payload.',
+      });
+      return;
+    }
+    next(err);
+  });
 
   app.get('/healthz', createHealthHandler());
 
@@ -42,6 +62,9 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       repository: config.repository,
       verifyBearerToken: config.verifyBearerToken,
       fetchFn: config.fetchFn,
+      minIntervalBetweenRunsMs: config.minIntervalBetweenRunsMs,
+      maxRunDurationMs: config.maxRunDurationMs,
+      log: config.log,
       getSources: async ({ onlyAutomatable }) => {
         const { sources } = await resolvePipelineSources(config.repository, {
           onlyAutomatable,
@@ -64,19 +87,53 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
 }
 
 /**
- * Starts the HTTP server with graceful SIGTERM shutdown for Cloud Run.
+ * Starts the HTTP server with safe timeouts and graceful SIGTERM/SIGINT shutdown for Cloud Run.
  */
 export function startCloudRunServer(config: CloudRunServerConfig) {
   const port = config.port ?? Number(process.env.PORT || 8080);
+  const shutdownTimeoutMs = config.shutdownTimeoutMs ?? 10_000;
+  const logger = config.log ?? ((entry: StructuredLogEntry) => console.log(JSON.stringify(entry)));
   const app = createCloudRunApp(config);
 
   const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`Scanner HTTP service listening on port ${port} (not live-scheduled until Cloud Scheduler is created).`);
+    logger({
+      severity: 'INFO',
+      event: 'scanner_server_started',
+      timestamp: new Date().toISOString(),
+      port,
+      scheduled: false,
+    });
   });
 
+  // Align timeouts with Cloud Run (540s request timeout configured on service)
+  server.headersTimeout = 30_000;
+  server.requestTimeout = Math.max(30_000, (config.maxRunDurationMs ?? 480_000) + 15_000);
+
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
-    console.log(`Received ${signal}; shutting down gracefully.`);
-    server.close(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger({
+      severity: 'INFO',
+      event: 'scanner_server_shutdown_started',
+      timestamp: new Date().toISOString(),
+      signal,
+    });
+    const forceTimer = setTimeout(() => {
+      logger({
+        severity: 'WARNING',
+        event: 'scanner_server_shutdown_forced',
+        timestamp: new Date().toISOString(),
+        signal,
+      });
+      process.exit(1);
+    }, shutdownTimeoutMs);
+    forceTimer.unref?.();
+
+    server.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

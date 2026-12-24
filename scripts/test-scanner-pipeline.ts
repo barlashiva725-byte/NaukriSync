@@ -784,7 +784,8 @@ async function run() {
       [existing],
       new Set()
     );
-    assert.equal(weakCancel.action, 'new');
+    // Phase 4.14: unmatched cancellation corrigendum is held unresolved (never mutates unrelated job or creates standalone vacancy)
+    assert.equal(weakCancel.action, 'corrigendum_unresolved');
     assert.equal(weakCancel.matchedJobId, undefined);
 
     // Impossible calendar deadline (2027-02-31) must NOT overwrite existing closing date

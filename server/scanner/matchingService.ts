@@ -15,12 +15,159 @@ import {
   type RegisteredUserRecord,
 } from './scannerConfig';
 
+export type MatchClassification = 'eligible' | 'potentially_eligible' | 'ineligible';
+
+export interface MatchRecord {
+  userId: string;
+  jobId: string;
+  jobTitle: string;
+  shortOrg: string;
+  verificationStatus: JobNotification['verificationStatus'];
+  classification: MatchClassification;
+  eligibilityStatus: EligibilityResult['status'];
+  headlineReason: string;
+  matchedConditions: string[];
+  failedConditions: string[];
+  missingInformation: string[];
+  conflicts: string[];
+  officialUrl: string;
+  authority: 'deterministic_rule_engine';
+  evaluatedAt: string;
+}
+
 export interface UserJobMatch {
   jobId: string;
   jobTitle: string;
   shortOrg: string;
   verificationStatus: JobNotification['verificationStatus'];
+  classification: MatchClassification;
+  conflicts: string[];
   result: EligibilityResult;
+}
+
+/**
+ * Checks whether a job record contains contradictory or incomplete mandatory
+ * criteria that must never be silently treated as confirmed eligibility.
+ */
+export function detectConflictingJobRequirements(job: JobNotification): string[] {
+  const conflicts: string[] = [];
+  if (job.minAge !== null && job.maxAgeGeneral !== null && job.minAge > job.maxAgeGeneral) {
+    conflicts.push(
+      `Conflicting age limits: minimum age (${job.minAge}) exceeds maximum general age (${job.maxAgeGeneral}).`
+    );
+  }
+  if (
+    job.applicationStartDate &&
+    job.applicationEndDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(job.applicationStartDate) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(job.applicationEndDate) &&
+    job.applicationEndDate < job.applicationStartDate
+  ) {
+    conflicts.push(
+      `Conflicting dates: closing date (${job.applicationEndDate}) precedes opening date (${job.applicationStartDate}).`
+    );
+  }
+  if (
+    (job.minAge !== null || job.maxAgeGeneral !== null) &&
+    (!job.ageCutoffDate || !/^\d{4}-\d{2}-\d{2}$/.test(job.ageCutoffDate))
+  ) {
+    conflicts.push('Official age cutoff date is missing; age eligibility cannot be finalized.');
+  }
+  if (
+    job.minPercentageGeneral > 0 &&
+    job.minPercentageReserved > job.minPercentageGeneral
+  ) {
+    conflicts.push(
+      `Unusual percentage threshold: reserved (${job.minPercentageReserved}%) exceeds general (${job.minPercentageGeneral}%).`
+    );
+  }
+  return conflicts;
+}
+
+function isAgeFailureMessage(msg: string): boolean {
+  return /\bage\b/i.test(msg);
+}
+
+function classifyMatchResult(
+  job: JobNotification,
+  rawResult: EligibilityResult,
+  conflicts: string[]
+): { classification: MatchClassification; headlineReason: string } {
+  const hasAgeContradiction =
+    job.minAge !== null && job.maxAgeGeneral !== null && job.minAge > job.maxAgeGeneral;
+  const hasPercentageContradiction =
+    job.minPercentageGeneral > 0 && job.minPercentageReserved > job.minPercentageGeneral;
+
+  // Filter out failures that come solely from a contradictory rule on the job itself.
+  // All trustworthy mandatory failures (branch, degree, nationality, gender, non-conflicting age/%)
+  // remain strictly disqualifying.
+  const trustworthyFailures = rawResult.failedConditions.filter((msg) => {
+    if (hasAgeContradiction && isAgeFailureMessage(msg)) return false;
+    if (hasPercentageContradiction && /\baggregate\b|\bpercentage\b/i.test(msg)) return false;
+    return true;
+  });
+
+  if (
+    trustworthyFailures.length > 0 ||
+    (rawResult.status === 'not_eligible' && !hasAgeContradiction && !hasPercentageContradiction)
+  ) {
+    return {
+      classification: 'ineligible',
+      headlineReason: trustworthyFailures[0] || rawResult.headlineReason,
+    };
+  }
+
+  if (
+    conflicts.length > 0 ||
+    rawResult.status === 'manual_verification' ||
+    rawResult.status === 'not_eligible' ||
+    rawResult.missingInformation.length > 0 ||
+    job.verificationStatus !== 'Verified Official Notification'
+  ) {
+    let headlineReason = rawResult.headlineReason;
+    if (conflicts.length > 0) {
+      headlineReason = conflicts[0];
+    } else if (job.verificationStatus !== 'Verified Official Notification') {
+      headlineReason = `Notice status is ${job.verificationStatus}; requires verification before confirming eligibility.`;
+    }
+    return { classification: 'potentially_eligible', headlineReason };
+  }
+
+  return { classification: 'eligible', headlineReason: rawResult.headlineReason };
+}
+
+/**
+ * Evaluates a single user profile against a job using the canonical
+ * `evaluateEligibility()` engine, enforcing strict mandatory-failure priority,
+ * unknown-data conservatism, and conflicting-requirement checks.
+ */
+export function evaluateMatchForUser(
+  user: RegisteredUserRecord,
+  job: JobNotification,
+  now: Date = new Date()
+): MatchRecord {
+  const rawResult = evaluateEligibility(user.profile, job, now);
+  const conflicts = detectConflictingJobRequirements(job);
+  const { classification, headlineReason } = classifyMatchResult(job, rawResult, conflicts);
+  const missingInformation = [...rawResult.missingInformation];
+
+  return {
+    userId: user.uid,
+    jobId: job.id,
+    jobTitle: job.title,
+    shortOrg: job.shortOrg,
+    verificationStatus: job.verificationStatus,
+    classification,
+    eligibilityStatus: rawResult.status,
+    headlineReason,
+    matchedConditions: [...rawResult.matchedConditions],
+    failedConditions: [...rawResult.failedConditions],
+    missingInformation,
+    conflicts,
+    officialUrl: job.officialUrl,
+    authority: 'deterministic_rule_engine',
+    evaluatedAt: now.toISOString(),
+  };
 }
 
 export interface AlertGenerationStats {
@@ -54,16 +201,45 @@ export function matchJobsForUser(
     if (!isJobActive(job, now)) continue;
 
     const result = evaluateEligibility(user.profile, job, now);
+    const conflicts = detectConflictingJobRequirements(job);
+    const { classification } = classifyMatchResult(job, result, conflicts);
     matches.push({
       jobId: job.id,
       jobTitle: job.title,
       shortOrg: job.shortOrg,
       verificationStatus: job.verificationStatus,
+      classification,
+      conflicts,
       result,
     });
   }
 
   return matches;
+}
+
+/**
+ * Generates traceable, deterministic MatchRecord entries across users and active
+ * non-demo jobs without fabricating match percentages or overriding mandatory failures.
+ */
+export function generateMatchRecords(
+  users: RegisteredUserRecord[],
+  jobs: JobNotification[],
+  options?: { now?: Date; includePending?: boolean }
+): MatchRecord[] {
+  const now = options?.now ?? new Date();
+  const includePending = options?.includePending ?? false;
+  const records: MatchRecord[] = [];
+
+  for (const user of users) {
+    for (const job of jobs) {
+      if (job.verificationStatus === 'Sample / Demo Data') continue;
+      if (job.verificationStatus === 'Expired' || job.verificationStatus === 'Cancelled') continue;
+      if (!includePending && job.verificationStatus !== 'Verified Official Notification') continue;
+      if (!isJobActive(job, now)) continue;
+      records.push(evaluateMatchForUser(user, job, now));
+    }
+  }
+  return records;
 }
 
 /**
@@ -113,7 +289,7 @@ export function generateDailyUserAlerts(
       const tracking = tracked[job.id];
       const alreadySubmitted = tracking ? SUBMITTED_STAGES.has(tracking.stage) : false;
 
-      if (match.result.status === 'eligible') {
+      if (match.classification === 'eligible' && match.result.status === 'eligible') {
         pushAlert(
           {
             id: `match-${user.uid}-${job.id}`,

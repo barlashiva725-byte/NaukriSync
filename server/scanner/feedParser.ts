@@ -198,15 +198,34 @@ export function parseOfficialHtmlNotices(
     const resolvedUrl = resolveSafeUrl(rawHref, baseUrl, allowedHostnames);
     if (!resolvedUrl || seenUrls.has(resolvedUrl)) continue;
 
-    const isPdf = /\.pdf(\?|$)/i.test(resolvedUrl);
+    const isPdf = (() => {
+      try {
+        return /\.pdf(?:$|\/)/i.test(new URL(resolvedUrl).pathname);
+      } catch {
+        return /\.pdf(\?|$)/i.test(resolvedUrl);
+      }
+    })();
     const matchesExplicitHref = Boolean(allowHrefPattern?.test(resolvedUrl));
     if (!matchesExplicitHref && innerText.length < 8) continue;
     if (!isPdf && !matchesExplicitHref && !RECRUITMENT_LINK_RE.test(innerText)) continue;
 
-    // Gather small surrounding snippet (same table row / list item context) for dates/advt hints
-    const startIdx = Math.max(0, match.index - 180);
-    const endIdx = Math.min(html.length, match.index + match[0].length + 260);
-    const contextSnippet = stripTags(html.slice(startIdx, endIdx));
+    // Gather small surrounding snippet clamped to the same table row / list item / paragraph boundary
+    // so adjacent notices or sibling corrigendum/parent links never bleed into each other's text.
+    const rawBefore = html.slice(Math.max(0, match.index - 240), match.index);
+    const rawAfter = html.slice(match.index + match[0].length, Math.min(html.length, match.index + match[0].length + 280));
+    const prevBoundaryRe = /<(?:\/(?:li|tr|p|div|a|section|article)\b[^>]*|(?:li|tr|p|div|section|article)\b[^>]*)>/gi;
+    let clampedBefore = rawBefore;
+    let bMatch: RegExpExecArray | null;
+    let lastBoundaryEnd = -1;
+    while ((bMatch = prevBoundaryRe.exec(rawBefore)) !== null) {
+      lastBoundaryEnd = bMatch.index + bMatch[0].length;
+    }
+    if (lastBoundaryEnd >= 0) clampedBefore = rawBefore.slice(lastBoundaryEnd);
+
+    const nextBoundaryRe = /<(?:\/(?:li|tr|p|div|section|article)\b[^>]*|(?:li|tr|p|div|a|section|article)\b[^>]*)>/i;
+    const afterBoundary = nextBoundaryRe.exec(rawAfter);
+    const clampedAfter = afterBoundary ? rawAfter.slice(0, afterBoundary.index) : rawAfter;
+    const contextSnippet = stripTags(`${clampedBefore}${match[0]}${clampedAfter}`);
 
     // Skip generic navigation anchors unless the href matches an explicit portal detail-page pattern
     if (

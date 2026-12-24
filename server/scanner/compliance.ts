@@ -132,7 +132,7 @@ export function parseRobotsTxt(robotsText: string): RobotsRules {
   let sawRuleInGroup = false;
 
   const groupApplies = () =>
-    currentAgents.some((a) => a === '*' || a.includes('sarkaripath'));
+    currentAgents.some((a) => a === '*' || a.includes('naukrisync') || a.includes('sarkaripath'));
 
   for (const rawLine of lines) {
     const line = rawLine.split('#')[0].trim();
@@ -236,6 +236,7 @@ export function detectAccessChallenge(
 
 export class DomainRateLimiter {
   private lastRequestByHost = new Map<string, number>();
+  private _waitCount = 0;
 
   constructor(
     private readonly defaultMinDelayMs: number = SCANNER_CONFIG.http.minDelayBetweenSameDomainMs,
@@ -243,19 +244,27 @@ export class DomainRateLimiter {
       new Promise((resolve) => setTimeout(resolve, ms))
   ) {}
 
-  async waitForDomain(url: string, overrideDelayMs?: number | null): Promise<void> {
+  get waitCount(): number {
+    return this._waitCount;
+  }
+
+  async waitForDomain(url: string, overrideDelayMs?: number | null): Promise<boolean> {
     let host = '';
     try {
       host = new URL(url).hostname.toLowerCase();
     } catch {
-      return;
+      return false;
     }
     const minDelay = Math.max(this.defaultMinDelayMs, overrideDelayMs ?? 0);
     const last = this.lastRequestByHost.get(host) ?? 0;
     const elapsed = Date.now() - last;
+    let waited = false;
     if (last > 0 && elapsed < minDelay) {
+      this._waitCount++;
+      waited = true;
       await this.sleepFn(minDelay - elapsed);
     }
     this.lastRequestByHost.set(host, Date.now());
+    return waited;
   }
 }
