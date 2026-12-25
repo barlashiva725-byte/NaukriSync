@@ -644,13 +644,13 @@ async function run() {
     assert.equal(mCivil.classification, 'ineligible');
     assert.ok(mCivil.failedConditions.some((f) => /Branch mismatch/i.test(f)));
 
-    // Missing DOB -> potentially_eligible (never confirmed eligible)
+    // Missing DOB -> insufficient_information (never confirmed eligible)
     const missingDob: RegisteredUserRecord = {
       uid: 'u-nodob',
       profile: { ...exactBorder.profile, dateOfBirth: '' },
     };
     const mNoDob = evaluateMatchForUser(missingDob, job, FIXED_NOW);
-    assert.equal(mNoDob.classification, 'potentially_eligible');
+    assert.equal(mNoDob.classification, 'insufficient_information');
     assert.ok(mNoDob.missingInformation.includes('Date of Birth'));
 
     // Conflicting job requirements -> never eligible (flagged potentially_eligible)

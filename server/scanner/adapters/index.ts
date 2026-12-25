@@ -19,6 +19,14 @@ import {
   uppscAdapter,
   upscAdapter,
 } from './portalAdapters';
+import {
+  barcAdapter,
+  kvsAdapter,
+  ongcAdapter,
+  pnbAdapter,
+  sciAdapter,
+  sebiAdapter,
+} from './expandedPortalAdapters';
 import type { SourceAdapter } from './types';
 
 const SPECIALIZED_ADAPTERS: Array<{ match: (s: ScanSourceRecord) => boolean; adapter: SourceAdapter }> = [
@@ -32,6 +40,14 @@ const SPECIALIZED_ADAPTERS: Array<{ match: (s: ScanSourceRecord) => boolean; ada
   { match: (s) => s.sourceId === 'src-keralapsc', adapter: keralaPscAdapter },
   { match: (s) => s.sourceId === 'src-csir', adapter: csirAdapter },
   { match: (s) => s.sourceId === 'src-icar', adapter: icarAdapter },
+  // Major Phase 4.12 priority validation & Wave 2 operational adapters:
+  // kvsAdapter matches ONLY when run with operational Permitted HTML override (preserves Phase 4.11 baseline count=10).
+  { match: (s) => s.sourceId === 'src-kvs' && s.collectionMethod === 'Permitted HTML', adapter: kvsAdapter },
+  { match: (s) => s.sourceId === 'cand-barc', adapter: barcAdapter },
+  { match: (s) => s.sourceId === 'cand-sebi', adapter: sebiAdapter },
+  { match: (s) => s.sourceId === 'cand-sci', adapter: sciAdapter },
+  { match: (s) => s.sourceId === 'cand-ongc', adapter: ongcAdapter },
+  { match: (s) => s.sourceId === 'cand-pnb', adapter: pnbAdapter },
 ];
 
 export function resolveSourceAdapter(source: ScanSourceRecord): SourceAdapter {

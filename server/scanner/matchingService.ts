@@ -15,7 +15,11 @@ import {
   type RegisteredUserRecord,
 } from './scannerConfig';
 
-export type MatchClassification = 'eligible' | 'potentially_eligible' | 'ineligible';
+export type MatchClassification =
+  | 'eligible'
+  | 'potentially_eligible'
+  | 'ineligible'
+  | 'insufficient_information';
 
 export interface MatchRecord {
   userId: string;
@@ -117,11 +121,17 @@ function classifyMatchResult(
     };
   }
 
+  if (rawResult.missingInformation.length > 0) {
+    return {
+      classification: 'insufficient_information',
+      headlineReason: `Missing required profile information: ${rawResult.missingInformation.join(', ')}.`,
+    };
+  }
+
   if (
     conflicts.length > 0 ||
     rawResult.status === 'manual_verification' ||
     rawResult.status === 'not_eligible' ||
-    rawResult.missingInformation.length > 0 ||
     job.verificationStatus !== 'Verified Official Notification'
   ) {
     let headlineReason = rawResult.headlineReason;

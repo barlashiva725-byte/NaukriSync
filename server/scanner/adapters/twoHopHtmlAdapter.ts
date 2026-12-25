@@ -40,6 +40,8 @@ export interface TwoHopHtmlConfig {
   maxDetailPages?: number;
   /** Optional cap on distinct recruitment PDFs emitted per detail page (default 6). */
   maxPdfsPerDetailPage?: number;
+  /** Optional deterministic priority rank for detail-page fetching (lower value = fetched first). */
+  prioritizeDetailItem?: (item: RawFeedItem) => number;
 }
 
 function decodeSimpleEntities(input: string): string {
@@ -180,23 +182,56 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
         });
       }
 
+      const resumeRank = new Map<string, number>();
+      (ctx.resumeDeferredUrls ?? []).forEach((u, idx) => {
+        const k = u.trim().toLowerCase().replace(/\/+$/, '');
+        if (k && !resumeRank.has(k)) resumeRank.set(k, idx);
+      });
+      const orderedCandidates = (() => {
+        const base = config.prioritizeDetailItem
+          ? candidates
+              .map((item, idx) => ({ item, idx, prio: config.prioritizeDetailItem!(item) }))
+              .sort((a, b) => (a.prio !== b.prio ? a.prio - b.prio : a.idx - b.idx))
+              .map((entry) => entry.item)
+          : candidates;
+        if (resumeRank.size === 0) return base;
+        return [...base].sort((a, b) => {
+          const aRank = resumeRank.get(a.officialUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER;
+          const bRank = resumeRank.get(b.officialUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER;
+          return aRank - bRank;
+        });
+      })();
+
       const detailCap = Math.min(config.maxDetailPages ?? ctx.maxDetailPagesPerRun, ctx.maxDetailPagesPerRun);
       let detailPagesAttempted = 0;
+      const attemptedDetailUrls = new Set<string>();
+      const deferredDetailUrls: string[] = [];
       const enriched: RawFeedItem[] = [];
 
-      for (const item of candidates) {
+      for (const item of orderedCandidates) {
         if (enriched.length >= ctx.maxNoticesPerSource) break;
 
-        const needsSecondHop =
+        const isEligibleDetail =
           !item.officialPdfUrl &&
-          detailPagesAttempted < detailCap &&
           config.detailUrlPattern.test(item.officialUrl) &&
           isAllowedOfficialUrl(item.officialUrl, ctx.allowedHostnames);
 
-        if (!needsSecondHop) {
+        if (!isEligibleDetail) {
           enriched.push(item);
           continue;
         }
+
+        const normDetailKey = item.officialUrl.toLowerCase().replace(/\/+$/, '');
+        if (attemptedDetailUrls.has(normDetailKey)) {
+          continue;
+        }
+
+        if (detailPagesAttempted >= detailCap) {
+          deferredDetailUrls.push(item.officialUrl);
+          enriched.push(item);
+          continue;
+        }
+        attemptedDetailUrls.add(normDetailKey);
 
         const detailPrep = await ctx.prepareRequest(item.officialUrl);
         if (!detailPrep.allowed) {
@@ -283,10 +318,17 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
         }
       }
 
+      if (deferredDetailUrls.length > 0) {
+        warnings.push(
+          `Deferred ${deferredDetailUrls.length} detail page(s) beyond bounded cap (${detailCap}).`
+        );
+      }
+
       return makeEmptyAdapterResult(config.adapterId, {
         items: enriched.slice(0, ctx.maxNoticesPerSource),
         warnings,
         detailPagesFetched: detailPagesAttempted,
+        ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
       });
     },
   };

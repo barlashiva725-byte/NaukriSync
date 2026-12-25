@@ -50,6 +50,8 @@ export interface AdapterExecutionContext {
   maxDetailPagesPerRun: number;
   /** Bounded cap on total notices returned per source. */
   maxNoticesPerSource: number;
+  /** Prior-run deferred detail URLs to prioritize before fresh tail URLs (still cap/robots/allowlist enforced). */
+  resumeDeferredUrls?: readonly string[];
 }
 
 export interface AdapterDiscoveryResult {
@@ -62,6 +64,7 @@ export interface AdapterDiscoveryResult {
   healthIssue: PortalHealthIssue | null;
   warnings: string[];
   detailPagesFetched: number;
+  deferredDetailUrls?: string[];
   nextCursor?: string;
 }
 

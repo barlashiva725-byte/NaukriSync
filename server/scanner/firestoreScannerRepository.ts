@@ -17,11 +17,14 @@
  *   - Preserves existing `createdAt` timestamps on job updates.
  */
 
+import { createHash } from 'node:crypto';
 import { createEmptyProfile } from '../../src/data/indianStates';
 import type { JobNotification, StudentProfile } from '../../src/types';
 import {
   SCANNER_CONFIG,
+  type AmendmentRecord,
   type DailyUserAlert,
+  type OriginalJobSnapshot,
   type RegisteredUserRecord,
   type ScannerRepository,
   type ScanRunRecord,
@@ -391,6 +394,56 @@ export class FirestoreScannerRepository implements ScannerRepository {
         recordedAt: this.timestamps.now(),
       })
     );
+  }
+
+  private toAmendmentDocId(amendmentKey: string): string {
+    return `amd-${createHash('sha256').update(amendmentKey).digest('hex').slice(0, 32)}`;
+  }
+
+  async listAmendments(): Promise<AmendmentRecord[]> {
+    const snap = await this.withRetry(() => this.db.collection(this.cols.scanAmendments).get());
+    return snap.docs
+      .map((doc) => doc.data() as unknown as AmendmentRecord)
+      .filter((rec) => Boolean(rec && typeof rec.amendmentKey === 'string' && rec.amendmentKey.length > 0));
+  }
+
+  async saveAmendment(record: AmendmentRecord): Promise<void> {
+    const docId = this.toAmendmentDocId(record.amendmentKey);
+    const ref = this.db.collection(this.cols.scanAmendments).doc(docId);
+    await this.withRetry(() =>
+      ref.set(
+        {
+          ...record,
+          updatedAt: this.timestamps.now(),
+        },
+        { merge: true }
+      )
+    );
+  }
+
+  async listOriginalSnapshots(): Promise<OriginalJobSnapshot[]> {
+    const snap = await this.withRetry(() => this.db.collection(this.cols.scanOriginalSnapshots).get());
+    return snap.docs
+      .map((doc) => doc.data() as unknown as OriginalJobSnapshot)
+      .filter((s) => Boolean(s && typeof s.jobId === 'string' && s.jobId.length > 0));
+  }
+
+  async saveOriginalSnapshot(snapshot: OriginalJobSnapshot): Promise<void> {
+    if (!snapshot.jobId || !/^[a-zA-Z0-9_-]{1,128}$/.test(snapshot.jobId)) {
+      throw new Error(`Invalid snapshot jobId: ${String(snapshot.jobId).slice(0, 40)}`);
+    }
+    const ref = this.db.collection(this.cols.scanOriginalSnapshots).doc(snapshot.jobId);
+    try {
+      await this.withRetry(() =>
+        ref.create({
+          ...snapshot,
+          recordedAt: this.timestamps.now(),
+        })
+      );
+    } catch (err) {
+      // Snapshots are strictly immutable once captured for a jobId.
+      if (!isAlreadyExistsError(err)) throw err;
+    }
   }
 
   async listRegisteredUsers(): Promise<RegisteredUserRecord[]> {

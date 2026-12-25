@@ -24,6 +24,8 @@ export const SCANNER_CONFIG = {
     jobs: 'jobs',
     jobHashes: 'jobHashes',
     scanRuns: 'scanRuns',
+    scanAmendments: 'scanAmendments',
+    scanOriginalSnapshots: 'scanOriginalSnapshots',
     users: 'users',
     notificationsSubcollection: 'notifications',
     trackedJobsSubcollection: 'trackedJobs',
@@ -71,11 +73,27 @@ export const SOURCE_APPROVED_EXTRA_HOSTNAMES: Readonly<Record<string, readonly s
   'src-sbi': ['sbi.co.in'],
   // Official RBI apex host serving notifications_rss.xml (opportunities.rbi.org.in is in officialSources.ts)
   'src-rbi': ['rbi.org.in'],
-  // Official KVS redirect target (officialSources.ts still lists kvsangathan.nic.in)
-  'src-kvs': ['kvs.gov.in'],
+  // Official KVS redirect target + S3WaaS CDN PDF host (strictly tenant-prefix-locked
+  // to /s32d2ca7eedf739ef4c3800713ec482e1a/ inside kvsAdapter; robots.txt 404 on CDN, 200 on kvs.gov.in)
+  'src-kvs': ['kvs.gov.in', 'cdnbbsr.s3waas.gov.in'],
   // Official apex aliases for IBPS and DRDO
   'src-ibps': ['ibps.in'],
   'src-drdo': ['drdo.gov.in'],
+};
+
+/**
+ * Exact approved hostnames for candidate sources validated in the 2026-12-25 audits:
+ *   - `cand-barc`, `cand-sci`, `cand-ongc`: promoted operational sources (`expandedSources.ts`).
+ *   - `cand-pnb`: promoted as `operational_listing_only` (RBI `.bank.in` migration; PDFs behind `__doPostBack`).
+ *   - `cand-sebi`: listing-verified only; detail pages hit `captcha_detected` so retained as candidate.
+ * Kept strictly separate from the frozen 36 `OFFICIAL_SOURCES`.
+ */
+export const PROMOTED_OPERATIONAL_HOSTNAMES: Readonly<Record<string, readonly string[]>> = {
+  'cand-barc': ['www.barc.gov.in', 'barc.gov.in'],
+  'cand-sebi': ['www.sebi.gov.in', 'sebi.gov.in'],
+  'cand-sci': ['www.sci.gov.in', 'sci.gov.in', 'cdnbbsr.s3waas.gov.in'],
+  'cand-ongc': ['ongcindia.com', 'www.ongcindia.com'],
+  'cand-pnb': ['pnb.bank.in', 'www.pnbindia.in', 'pnbindia.in'],
 };
 
 function buildSourceApprovedHostnamesMap(): ReadonlyMap<string, ReadonlySet<string>> {
@@ -99,6 +117,12 @@ function buildSourceApprovedHostnamesMap(): ReadonlyMap<string, ReadonlySet<stri
       if (norm) hosts.add(norm);
     }
     map.set(src.sourceId, hosts);
+  }
+  for (const [promotedId, hostList] of Object.entries(PROMOTED_OPERATIONAL_HOSTNAMES)) {
+    map.set(
+      promotedId,
+      new Set(hostList.map((h) => h.trim().toLowerCase().replace(/\.$/, '')).filter(Boolean))
+    );
   }
   return map;
 }
@@ -141,6 +165,11 @@ export const SOURCE_PDF_MAX_PAGES: Readonly<Record<string, number>> = {
   'src-drdo': 24,
   'src-csir': 20,
   'src-icar': 20,
+  'src-kvs': 20,
+  'cand-barc': 20,
+  'cand-sebi': 20,
+  'cand-sci': 20,
+  'cand-ongc': 20,
 };
 
 export function getMaxPdfPagesForSource(sourceId: string): number {
@@ -182,6 +211,7 @@ export interface ScanRunRecord {
   healthIssue?: string;
   warnings?: string[];
   detailPagesFetched?: number;
+  deferredDetailUrls?: string[];
   errorMessage?: string;
 }
 
@@ -215,8 +245,43 @@ export type NoticeKind =
   | 'corrigendum'
   | 'deadline_extension'
   | 'vacancy_revision'
+  | 'vacancy_annexure'
   | 'cancellation'
   | 'post_application_notice';
+
+export type DocumentReferenceKind =
+  | 'advertisement_number'
+  | 'office_memorandum'
+  | 'file_number'
+  | 'circular_or_policy'
+  | 'gazette_or_order'
+  | 'unknown_reference';
+
+export interface DocumentReferenceClassification {
+  raw: string;
+  normalized: string;
+  kind: DocumentReferenceKind;
+  reason: string;
+  snippet: string;
+  confidence: FieldConfidence;
+}
+
+export interface VacancyBreakdownEntry {
+  label: string;
+  count: number;
+}
+
+export interface VacancyBreakdown {
+  declaredTotal?: number;
+  categoryWise: VacancyBreakdownEntry[];
+  stateWise: VacancyBreakdownEntry[];
+  regionWise: VacancyBreakdownEntry[];
+  bankWise: VacancyBreakdownEntry[];
+  postWise: VacancyBreakdownEntry[];
+  isSupplementaryOnly: boolean;
+  sourceEvidence: string;
+  conflicts: string[];
+}
 
 export interface PdfCoverageSummary {
   totalPages: number;
@@ -250,6 +315,7 @@ export type AmendmentType =
   | 'revised_advertisement'
   | 'deadline_extension'
   | 'vacancy_revision'
+  | 'vacancy_annexure'
   | 'cancellation'
   | 'other_amendment';
 
@@ -281,6 +347,7 @@ export interface AmendmentRecord {
   revisedApplicationEndDate?: string;
   previousVacancies?: number;
   revisedVacancies?: number;
+  vacancyBreakdown?: VacancyBreakdown;
   otherChangedFields: string[];
   evidencePageNumber?: number;
   evidenceSnippet: string;
@@ -345,6 +412,8 @@ export interface ExtractedNoticeCandidate {
   verificationNotes?: string[];
   usedAiExtraction?: boolean;
   pdfCoverage?: PdfCoverageSummary;
+  vacancyBreakdown?: VacancyBreakdown;
+  nonRecruitmentReferences?: DocumentReferenceClassification[];
 }
 
 export type ReconciliationAction =
@@ -413,6 +482,13 @@ export interface ScannerRepository {
   listKnownContentHashes(): Promise<Set<string>>;
   upsertJob(job: JobNotification, contentHash: string): Promise<void>;
   recordScanRun(run: ScanRunRecord): Promise<void>;
+  listAmendments?(): Promise<AmendmentRecord[]>;
+  saveAmendment?(record: AmendmentRecord): Promise<void>;
+  listOriginalSnapshots?(): Promise<OriginalJobSnapshot[]>;
+  saveOriginalSnapshot?(snapshot: OriginalJobSnapshot): Promise<void>;
   listRegisteredUsers?(): Promise<RegisteredUserRecord[]>;
   saveUserAlerts?(alerts: DailyUserAlert[]): Promise<number>;
+  /** Optional persistent queue for two-hop detail URLs deferred beyond per-run cap. */
+  listDeferredDetailUrls?(sourceId: string): Promise<string[]>;
+  saveDeferredDetailUrls?(sourceId: string, urls: string[]): Promise<void>;
 }

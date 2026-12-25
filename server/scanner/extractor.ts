@@ -22,12 +22,16 @@ import type { PdfPageText } from './pdfExtractor';
 import {
   type AmendmentRecord,
   type AmendmentType,
+  type DocumentReferenceClassification,
+  type DocumentReferenceKind,
   type FieldEvidence,
   type FieldUncertainty,
   type NoticeKind,
   type PdfCoverageSummary,
   type RawFeedItem,
   type ScanSourceRecord,
+  type VacancyBreakdown,
+  type VacancyBreakdownEntry,
 } from './scannerConfig';
 
 export interface ExtractionMetadata {
@@ -79,6 +83,8 @@ export interface ExtractionOutput {
   aiSummary?: string | null;
   aiWarnings?: string[];
   pdfCoverage?: PdfCoverageSummary;
+  nonRecruitmentReferences?: DocumentReferenceClassification[];
+  vacancyBreakdown?: VacancyBreakdown;
   amendmentDetails?: Omit<
     AmendmentRecord,
     'amendmentId' | 'linkStatus' | 'matchedJobId' | 'candidateParentIds' | 'appliedToParent' | 'discoveredAt'
@@ -891,6 +897,17 @@ export function classifyNoticeKind(
   if (/\b(revised\s+vacanc|increase[sd]?\s+vacanc|decrease[sd]?\s+vacanc|vacancy\s+revision|updated\s+vacanc)\b/i.test(headerSlice)) {
     return 'vacancy_revision';
   }
+  const annexureHaystack = `${meta?.title ?? ''}\n${meta?.officialPdfUrl ?? ''}\n${text.slice(0, 800)}`;
+  if (
+    /\bannexure[\s\-_]*[a-z0-9ivx]*\b.{0,70}\b(?:vacanc|bank[\s_-]*wise|state[\s_-]*wise|region[\s_-]*wise|category[\s_-]*wise|post[\s_-]*wise|indicative|tentative)|\b(?:vacanc|bank[\s_-]*wise|state[\s_-]*wise|region[\s_-]*wise|category[\s_-]*wise|post[\s_-]*wise)\b.{0,70}\bannexure/i.test(
+      annexureHaystack
+    ) &&
+    !/\b(?:proforma|certificate|undertaking|declaration|scribe|disability\s+form|specimen|format\s+of)\b/i.test(
+      annexureHaystack
+    )
+  ) {
+    return 'vacancy_annexure';
+  }
 
   const headerWithoutBoilerplate = headerSlice.replace(BOILERPLATE_CORRIGENDUM_RE, ' ');
   const hasExplicitCorrigendum =
@@ -1135,9 +1152,149 @@ function findCycleInText(
   return null;
 }
 
+function findAllCyclesInText(haystack: string): string[] {
+  if (!haystack) return [];
+  IBPS_CYCLE_PATTERN.lastIndex = 0;
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = IBPS_CYCLE_PATTERN.exec(haystack)) !== null) {
+    const canonicalId = normalizeRecruitmentCycleId(m[1].trim());
+    if (canonicalId) seen.add(canonicalId);
+  }
+  return Array.from(seen);
+}
+
+export interface IbpsCycleAmbiguityCheck {
+  ambiguous: boolean;
+  resolved: RecruitmentCycleExtractionResult | null;
+  conflictingCycleIds: string[];
+  reason?: string;
+}
+
+/**
+ * Checks whether an IBPS notice contains conflicting/multiple distinct canonical
+ * recruitment-cycle IDs across its title, PDF heading, or PDF filename (e.g.,
+ * `"Updated Vacancies for CRP-CSA-XV"` linked to a `CRP-CSA-XVI` PDF or a
+ * concatenated anchor containing both `CRP-CSA-XV` and `CRP-CSA-XVI`).
+ * Fails closed (`ambiguous: true`, `resolved: null`) instead of guessing.
+ */
+export function detectIbpsCycleAmbiguity(input: {
+  sourceId?: string;
+  hint?: string;
+  title?: string;
+  firstPageText?: string;
+  officialPdfUrl?: string;
+  officialUrl?: string;
+  bodyText?: string;
+}): IbpsCycleAmbiguityCheck {
+  if (input.hint) {
+    const canonicalId = normalizeRecruitmentCycleId(input.hint);
+    if (canonicalId) {
+      return {
+        ambiguous: false,
+        resolved: {
+          canonicalId,
+          rawMatch: input.hint.trim(),
+          source: 'hint',
+          confidence: 'high',
+          snippet: input.hint.trim(),
+        },
+        conflictingCycleIds: [],
+      };
+    }
+  }
+
+  const sourceLower = (input.sourceId ?? '').trim().toLowerCase();
+  const isIbpsUrl = /ibps\.in/i.test(`${input.officialPdfUrl ?? ''} ${input.officialUrl ?? ''}`);
+  if (
+    sourceLower &&
+    sourceLower !== 'src-ibps' &&
+    !isIbpsUrl &&
+    !/\bCRP[\s\-_–—/]+/i.test(`${input.title ?? ''}\n${input.firstPageText ?? ''}\n${input.officialPdfUrl ?? ''}`)
+  ) {
+    return { ambiguous: false, resolved: null, conflictingCycleIds: [] };
+  }
+
+  const filename = (() => {
+    const raw = input.officialPdfUrl ?? '';
+    if (!raw) return '';
+    try {
+      return decodeURIComponent(new URL(raw).pathname).split('/').pop() ?? '';
+    } catch {
+      return raw.split('/').pop() ?? '';
+    }
+  })().replace(/\.pdf$/i, '');
+
+  const titleCycles = findAllCyclesInText(input.title ?? '');
+  const headingCycles = findAllCyclesInText((input.firstPageText ?? '').slice(0, 800));
+  const filenameCycles = findAllCyclesInText(filename);
+
+  // 1. Multiple distinct cycles inside title itself -> ambiguous concatenated anchor
+  if (titleCycles.length > 1) {
+    return {
+      ambiguous: true,
+      resolved: null,
+      conflictingCycleIds: titleCycles,
+      reason: `Notice title references multiple distinct IBPS cycles (${titleCycles.join(', ')}).`,
+    };
+  }
+
+  // 2. Multiple distinct cycles inside PDF heading (first 800 chars) -> ambiguous multi-cycle notice
+  if (headingCycles.length > 1 && titleCycles.length === 0) {
+    return {
+      ambiguous: true,
+      resolved: null,
+      conflictingCycleIds: headingCycles,
+      reason: `PDF heading references multiple distinct IBPS cycles (${headingCycles.join(', ')}).`,
+    };
+  }
+
+  // 3. Cross-field disagreement between primary authoritative signals (title vs heading vs filename)
+  const primarySet = new Set<string>([
+    ...titleCycles,
+    ...(headingCycles.length === 1 ? headingCycles : []),
+    ...(filenameCycles.length === 1 ? filenameCycles : []),
+  ]);
+  if (primarySet.size > 1) {
+    const conflicts = Array.from(primarySet);
+    return {
+      ambiguous: true,
+      resolved: null,
+      conflictingCycleIds: conflicts,
+      reason: `Conflicting IBPS recruitment cycle IDs detected across title/heading/filename (${conflicts.join(' vs ')}).`,
+    };
+  }
+
+  const fromTitle = findCycleInText(input.title ?? '', 'title', 'high');
+  if (fromTitle) return { ambiguous: false, resolved: fromTitle, conflictingCycleIds: [] };
+
+  const fromHeading = findCycleInText((input.firstPageText ?? '').slice(0, 800), 'pdf_heading', 'high');
+  if (fromHeading) return { ambiguous: false, resolved: fromHeading, conflictingCycleIds: [] };
+
+  const fromFilename = findCycleInText(filename, 'pdf_filename', 'high');
+  if (fromFilename) return { ambiguous: false, resolved: fromFilename, conflictingCycleIds: [] };
+
+  const bodyCycles = findAllCyclesInText((input.bodyText ?? '').slice(0, 2_000));
+  if (bodyCycles.length > 1) {
+    return {
+      ambiguous: true,
+      resolved: null,
+      conflictingCycleIds: bodyCycles,
+      reason: `Notice body references multiple distinct IBPS cycles (${bodyCycles.join(', ')}) with no unambiguous title/heading/filename cycle.`,
+    };
+  }
+
+  return {
+    ambiguous: false,
+    resolved: findCycleInText((input.bodyText ?? '').slice(0, 2_000), 'body_text', 'medium'),
+    conflictingCycleIds: [],
+  };
+}
+
 /**
  * Extracts a canonical IBPS recruitment-cycle identifier from title, PDF heading,
- * PDF filename, notice text, or explicit hint — strictly avoiding generic bare words.
+ * PDF filename, notice text, or explicit hint — strictly avoiding generic bare words
+ * and returning `null` when conflicting cycle IDs are present (Major Phase 4.12).
  */
 export function extractIbpsRecruitmentCycleId(input: {
   sourceId?: string;
@@ -1148,44 +1305,7 @@ export function extractIbpsRecruitmentCycleId(input: {
   officialUrl?: string;
   bodyText?: string;
 }): RecruitmentCycleExtractionResult | null {
-  if (input.hint) {
-    const canonicalId = normalizeRecruitmentCycleId(input.hint);
-    if (canonicalId) {
-      return {
-        canonicalId,
-        rawMatch: input.hint.trim(),
-        source: 'hint',
-        confidence: 'high',
-        snippet: input.hint.trim(),
-      };
-    }
-  }
-  const sourceLower = (input.sourceId ?? '').trim().toLowerCase();
-  const isIbpsUrl = /ibps\.in/i.test(`${input.officialPdfUrl ?? ''} ${input.officialUrl ?? ''}`);
-  // Require IBPS source/URL context OR explicit CRP-<CADRE>-<ROMAN> prefix
-  if (sourceLower && sourceLower !== 'src-ibps' && !isIbpsUrl && !/\bCRP[\s\-_–—/]+/i.test(`${input.title ?? ''}\n${input.firstPageText ?? ''}\n${input.officialPdfUrl ?? ''}`)) {
-    return null;
-  }
-
-  const fromTitle = findCycleInText(input.title ?? '', 'title', 'high');
-  if (fromTitle) return fromTitle;
-
-  const fromHeading = findCycleInText((input.firstPageText ?? '').slice(0, 800), 'pdf_heading', 'high');
-  if (fromHeading) return fromHeading;
-
-  const filename = (() => {
-    const raw = input.officialPdfUrl ?? '';
-    if (!raw) return '';
-    try {
-      return decodeURIComponent(new URL(raw).pathname).split('/').pop() ?? '';
-    } catch {
-      return raw.split('/').pop() ?? '';
-    }
-  })();
-  const fromFilename = findCycleInText(filename.replace(/\.pdf$/i, ''), 'pdf_filename', 'high');
-  if (fromFilename) return fromFilename;
-
-  return findCycleInText((input.bodyText ?? '').slice(0, 2_000), 'body_text', 'medium');
+  return detectIbpsCycleAmbiguity(input).resolved;
 }
 
 /**
@@ -1265,6 +1385,330 @@ function parseCountToken(raw: string): number | undefined {
   return n;
 }
 
+const OM_REF_PREFIX_RE = /\b(?:o\.?\s*m\.?\s*(?:no\.?|number|#)?|office\s+memorandum\s*(?:no\.?|number|#)?)\s*[:\-–]?\s*$/i;
+const FILE_REF_PREFIX_RE = /\b(?:f\.?\s*no\.?|file\s*(?:no\.?|number|#)?|d\.?\s*o\.?\s*(?:no\.?|number)?|letter\s*(?:no\.?|number)?)\s*[:\-–]?\s*$/i;
+const CIRCULAR_POLICY_CTX_RE =
+  /\b(?:office\s+memorandum|o\.?\s*m\.?\s*no\.?|f\.?\s*no\.?|file\s+no\.?|depwd|dopt|ministry\s+of\s+(?:social\s+justice|personnel|finance|labour)|government\s+of\s+india\s+o\.?m\.?|circular\s+no\.?|guidelines?|policy|reservation\s+(?:rules?|guidelines?|memorandum)|clarification\s+regarding\s+(?:pwd|pwbd|scribe|disability)|disability\s+rights\s+act|rpw(?:d)?\s+act)\b/i;
+const GAZETTE_ORDER_CTX_RE =
+  /\b(?:gazette\s+notification|order\s+no\.?|s\.?\s*o\.?\s*no\.?|g\.?\s*s\.?\s*r\.?|writ\s+petition|w\.?\s*p\.?\s*\(|court\s+order|tribunal\s+order)\b/i;
+const MINISTRY_OM_SUFFIX_RE = /-(?:dd|estt|pers|res|sct|pp&?r|cs|fin|hr|admin|policy|legal)-[ivx0-9]{1,5}$/i;
+
+/**
+ * Classifies a candidate reference token (e.g. `CRPD/SCO/2026-27/32`, `URSC:04:2026`,
+ * or `38-16/2020-DD-III`) using surrounding context so government O.M., file, circular,
+ * policy, and order references are NEVER mistaken for recruitment advertisement numbers.
+ */
+export function classifyDocumentReference(
+  rawRef: string,
+  surroundingContext: string,
+  immediatePrefix = ''
+): DocumentReferenceClassification {
+  const raw = rawRef.replace(/[.,;:()]+$/, '').trim();
+  const normalized = normalizeAdvtNumber(raw);
+  const snippet = surroundingContext.replace(/\s+/g, ' ').trim().slice(0, 220);
+
+  if (OM_REF_PREFIX_RE.test(immediatePrefix)) {
+    return {
+      raw,
+      normalized,
+      kind: 'office_memorandum',
+      reason: 'Preceded by Office Memorandum / O.M. No. prefix.',
+      snippet,
+      confidence: 'high',
+    };
+  }
+  if (FILE_REF_PREFIX_RE.test(immediatePrefix)) {
+    return {
+      raw,
+      normalized,
+      kind: 'file_number',
+      reason: 'Preceded by File / F. No. / D.O. / Letter No. prefix.',
+      snippet,
+      confidence: 'high',
+    };
+  }
+  if (MINISTRY_OM_SUFFIX_RE.test(raw)) {
+    return {
+      raw,
+      normalized,
+      kind: 'office_memorandum',
+      reason: 'Matches government ministry/department O.M. division suffix pattern (e.g. -DD-III, -Estt-I).',
+      snippet,
+      confidence: 'high',
+    };
+  }
+  if (GAZETTE_ORDER_CTX_RE.test(surroundingContext) && !/\b(?:advt\.?|advertisement|employment\s+notice|vacancy\s+notice|cen)\b/i.test(immediatePrefix)) {
+    return {
+      raw,
+      normalized,
+      kind: 'gazette_or_order',
+      reason: 'Appears in gazette, statutory order, or court-order context.',
+      snippet,
+      confidence: 'medium',
+    };
+  }
+  if (CIRCULAR_POLICY_CTX_RE.test(surroundingContext) && !/\b(?:advt\.?|advertisement|employment\s+notice|vacancy\s+notice|cen)\b/i.test(immediatePrefix)) {
+    return {
+      raw,
+      normalized,
+      kind: 'circular_or_policy',
+      reason: 'Appears in policy, DoPT/DEPwD, circular, or reservation-guidelines context.',
+      snippet,
+      confidence: 'medium',
+    };
+  }
+
+  return {
+    raw,
+    normalized,
+    kind: 'advertisement_number',
+    reason: 'Matches recruitment advertisement context (preserves unfamiliar valid formats).',
+    snippet,
+    confidence: /\b(?:advt\.?|advertisement|cen|employment\s+notice|vacancy\s+notice|notification\s+no\.?|cat(?:egory)?\s+no\.?)\b/i.test(immediatePrefix)
+      ? 'high'
+      : 'medium',
+  };
+}
+
+/**
+ * Extracts a genuine recruitment advertisement number from title first, then body text,
+ * recording any rejected O.M., file, circular/policy, or order references separately.
+ */
+export function extractContextualRecruitmentAdvtNumber(
+  title: string,
+  combinedText: string
+): {
+  value: string;
+  snippet: string;
+  confidence: 'high' | 'medium';
+  nonRecruitmentReferences: DocumentReferenceClassification[];
+} {
+  const advtPattern =
+    /\b(?:advt\.?|advertisement|cen|employment\s+notice|vacancy\s+notice|notification\s+no\.?|notice\s+no\.?|cat(?:egory)?\s+no\.?)\s*(?:no\.?|number|#)?[:\s-]*([A-Z0-9][A-Z0-9/\-.:()]{2,40})/gi;
+  const structuredSlashNoPattern =
+    /\bno\.?\s*[:#-]?\s*([A-Z0-9][A-Z0-9\-]{0,14}[/\-:](?:[A-Z0-9\-]{1,14}[/\-:])?20\d{2}(?:-[A-Z0-9\-]{1,12})?)\b/gi;
+  const bareOmPattern =
+    /\b(\d{1,4}-\d{1,4}\/(?:19|20)\d{2}-[A-Z]{2,6}-[IVX0-9]{1,5})\b/gi;
+
+  const nonRecruitmentReferences: DocumentReferenceClassification[] = [];
+  const seenRejected = new Set<string>();
+  const pushRejected = (cls: DocumentReferenceClassification) => {
+    const key = `${cls.kind}:${cls.normalized || cls.raw.toLowerCase()}`;
+    if (seenRejected.has(key)) return;
+    seenRejected.add(key);
+    nonRecruitmentReferences.push(cls);
+  };
+
+  const scan = (
+    haystack: string
+  ): { value: string; snippet: string; confidence: 'high' | 'medium' } | null => {
+    const matches = [
+      ...Array.from(haystack.matchAll(advtPattern)).map((m) => ({ m, explicitAdvtPrefix: true })),
+      ...Array.from(haystack.matchAll(structuredSlashNoPattern)).map((m) => ({ m, explicitAdvtPrefix: false })),
+    ].sort((a, b) => (a.m.index ?? 0) - (b.m.index ?? 0));
+
+    for (const { m, explicitAdvtPrefix } of matches) {
+      const candidateVal = m[1].replace(/[.,;:()]+$/, '');
+      if (
+        !/\d/.test(candidateVal) ||
+        /^20\d{2}$/.test(candidateVal) ||
+        /^(?:is|are|of|for|the|and|dated|vide)$/i.test(candidateVal)
+      ) {
+        continue;
+      }
+      const matchStart = m.index ?? 0;
+      const valOffsetInMatch = m[0].indexOf(m[1]);
+      const prefixEnd = matchStart + Math.max(0, valOffsetInMatch);
+      const immediatePrefix = haystack.slice(Math.max(0, prefixEnd - 45), prefixEnd);
+      const contextStart = Math.max(0, matchStart - 100);
+      const contextEnd = Math.min(haystack.length, matchStart + m[0].length + 100);
+      const surroundingContext = haystack.slice(contextStart, contextEnd);
+
+      const cls = classifyDocumentReference(candidateVal, surroundingContext, immediatePrefix);
+      if (cls.kind !== 'advertisement_number') {
+        pushRejected(cls);
+        continue;
+      }
+      // Guard against non-advt "O.M. No. ..." where prefix wasn't directly matched by advtPattern
+      if (!explicitAdvtPrefix && OM_REF_PREFIX_RE.test(haystack.slice(Math.max(0, matchStart - 25), matchStart))) {
+        pushRejected({
+          ...cls,
+          kind: 'office_memorandum',
+          reason: 'Preceded by O.M. / Office Memorandum marker.',
+          confidence: 'high',
+        });
+        continue;
+      }
+      return {
+        value: candidateVal,
+        snippet: m[0],
+        confidence: explicitAdvtPrefix ? 'high' : 'medium',
+      };
+    }
+
+    // Also record standalone ministry O.M. references for audit traceability
+    bareOmPattern.lastIndex = 0;
+    let omMatch: RegExpExecArray | null;
+    while ((omMatch = bareOmPattern.exec(haystack)) !== null) {
+      const idx = omMatch.index;
+      const ctx = haystack.slice(Math.max(0, idx - 80), Math.min(haystack.length, idx + omMatch[0].length + 80));
+      pushRejected(classifyDocumentReference(omMatch[1], ctx, haystack.slice(Math.max(0, idx - 35), idx)));
+    }
+    return null;
+  };
+
+  const fromTitle = scan(title);
+  if (fromTitle) {
+    // Still capture any O.M. references in the body for traceability
+    scan(combinedText);
+    return { ...fromTitle, nonRecruitmentReferences };
+  }
+  const fromBody = scan(combinedText);
+  if (fromBody) {
+    return { ...fromBody, nonRecruitmentReferences };
+  }
+  return { value: '', snippet: '', confidence: 'medium', nonRecruitmentReferences };
+}
+
+const CATEGORY_LABEL_RE = /^(?:ur|unreserved|gen|general|obc(?:[\s\-–]*\(?ncl\)?)?|sc|st|ews|pwbd|pwd|esm|ex[\s-]*servicemen|vi|hi|oh|oc|ld|id|md)$/i;
+const BANK_LABEL_RE = /\b(?:bank\s+of\s+[a-z &]+|[a-z &]+\s+bank(?:\s+of\s+india)?|pnb|sbi|canara\s+bank|uco\s+bank|gramin\s+bank|grameena?\s+bank|vikas\s+bank|rural\s+bank|rrb)\b/i;
+const REGION_LABEL_RE = /\b(?:region|zone|circle|north(?:ern)?|south(?:ern)?|east(?:ern)?|west(?:ern)?|central|north[\s-]*east)\b/i;
+
+/**
+ * Extracts structured vacancy counts while strictly separating `declaredTotal` from
+ * category-wise, state-wise, region-wise, bank-wise, and post-wise supplementary breakdowns.
+ * NEVER double-adds supplementary totals onto `declaredTotal` and flags internal conflicts.
+ */
+export function extractVacancyBreakdown(
+  text: string,
+  opts?: { pdfPages?: readonly PdfPageText[]; isSupplementaryOnly?: boolean }
+): VacancyBreakdown | undefined {
+  const sources = opts?.pdfPages && opts.pdfPages.length > 0
+    ? opts.pdfPages.map((p) => p.text)
+    : [text];
+  const categoryWise: VacancyBreakdownEntry[] = [];
+  const stateWise: VacancyBreakdownEntry[] = [];
+  const regionWise: VacancyBreakdownEntry[] = [];
+  const bankWise: VacancyBreakdownEntry[] = [];
+  const postWise: VacancyBreakdownEntry[] = [];
+  const declaredTotals: number[] = [];
+  const conflicts: string[] = [];
+  let sourceEvidence = '';
+
+  const parseIntSafe = (raw: string): number | null => {
+    const clean = raw.replace(/,/g, '').trim();
+    if (!/^\d{1,6}$/.test(clean)) return null;
+    const n = Number(clean);
+    return Number.isInteger(n) && n >= 0 && n <= 2_000_000 ? n : null;
+  };
+
+  for (const chunk of sources) {
+    const lines = chunk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      // Explicit declared total lines
+      const totalMatch =
+        /\b(?:grand\s+total|total\s+(?:revised\s+)?(?:number\s+of\s+)?vacanc(?:y|ies)|total\s+posts?)\s*(?:\||\t|[:=\-–])\s*(\d{1,3}(?:,\d{2,3})*|\d{1,6})\b/i.exec(
+          line
+        ) ??
+        /^total\s*(?:\||\t|[:=\-–])\s*(\d{1,3}(?:,\d{2,3})*|\d{1,6})\b/i.exec(line);
+      if (totalMatch) {
+        const n = parseIntSafe(totalMatch[1]);
+        if (n !== null && n > 0) {
+          declaredTotals.push(n);
+          if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+        }
+        continue;
+      }
+
+      // Delimited rows: "Label | Count" or "Label | col1 | ... | total"
+      if (line.includes('|') || line.includes('\t')) {
+        const cells = line.split(/[|\t]/).map((c) => c.trim()).filter(Boolean);
+        if (cells.length >= 2) {
+          const label = cells[0];
+          if (/^(?:s\.?\s*no\.?|sr\.?\s*no\.?|bank|state|region|zone|circle|category|post|name\s+of)/i.test(label) && cells.slice(1).every((c) => parseIntSafe(c) === null)) {
+            continue;
+          }
+          // Skip rows where the "last" number looks like a year
+          const numericCells = cells
+            .slice(1)
+            .map((c) => parseIntSafe(c))
+            .filter((n): n is number => n !== null);
+          if (numericCells.length === 0) continue;
+          const rowCount = numericCells[numericCells.length - 1];
+          if (/^20[123]\d$/.test(String(rowCount)) && cells.length === 2 && /\b(?:year|date|batch|cycle)\b/i.test(label)) {
+            continue;
+          }
+          if (CATEGORY_LABEL_RE.test(label)) {
+            categoryWise.push({ label, count: rowCount });
+            if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+          } else if (INDIAN_STATE_NAMES.some((st) => st.toLowerCase() === label.toLowerCase())) {
+            stateWise.push({ label, count: rowCount });
+            if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+          } else if (BANK_LABEL_RE.test(label)) {
+            bankWise.push({ label, count: rowCount });
+            if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+          } else if (REGION_LABEL_RE.test(label)) {
+            regionWise.push({ label, count: rowCount });
+            if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+          } else if (cells.length >= 2 && label.length >= 3 && label.length <= 80 && !/\b(?:age|fee|date|pay|salary|rs\.?|inr|₹)\b/i.test(label)) {
+            postWise.push({ label, count: rowCount });
+            if (!sourceEvidence) sourceEvidence = line.slice(0, 200);
+          }
+        }
+      }
+    }
+  }
+
+  const distinctTotals = Array.from(new Set(declaredTotals)).sort((a, b) => a - b);
+  let declaredTotal: number | undefined;
+  if (distinctTotals.length === 1) {
+    declaredTotal = distinctTotals[0];
+  } else if (distinctTotals.length > 1) {
+    conflicts.push(
+      `Conflicting declared total vacancy counts found (${distinctTotals.join(', ')}); manual verification required.`
+    );
+  }
+
+  const hasAny =
+    declaredTotal !== undefined ||
+    categoryWise.length > 0 ||
+    stateWise.length > 0 ||
+    regionWise.length > 0 ||
+    bankWise.length > 0 ||
+    postWise.length > 0 ||
+    conflicts.length > 0;
+  if (!hasAny) return undefined;
+
+  // Cross-check non-overlapping breakdowns against declaredTotal WITHOUT overwriting or double-adding
+  if (declaredTotal !== undefined) {
+    const checkSum = (entries: VacancyBreakdownEntry[], label: string) => {
+      if (entries.length < 2) return;
+      const sum = entries.reduce((acc, e) => acc + e.count, 0);
+      if (sum > 0 && sum !== declaredTotal) {
+        conflicts.push(
+          `${label} breakdown sum (${sum}) does not match declared total (${declaredTotal}); holding for review without overwriting.`
+        );
+      }
+    };
+    const coreCats = categoryWise.filter((e) => /^(?:ur|unreserved|gen|general|obc|sc|st|ews)/i.test(e.label));
+    if (coreCats.length >= 3) checkSum(coreCats, 'Category-wise');
+    if (bankWise.length >= 2) checkSum(bankWise, 'Bank-wise');
+    if (stateWise.length >= 2) checkSum(stateWise, 'State-wise');
+  }
+
+  return {
+    ...(declaredTotal !== undefined ? { declaredTotal } : {}),
+    categoryWise,
+    stateWise,
+    regionWise,
+    bankWise,
+    postWise,
+    isSupplementaryOnly: Boolean(opts?.isSupplementaryOnly),
+    sourceEvidence,
+    conflicts,
+  };
+}
+
 /**
  * Extracts structured amendment fields (parent advt number, corrigendum identifier,
  * previous/revised start/end dates, previous/revised vacancy counts, other changed fields,
@@ -1297,6 +1741,7 @@ export function extractAmendmentDetails(input: {
   if (input.noticeKind === 'cancellation') amendmentType = 'cancellation';
   else if (input.noticeKind === 'deadline_extension') amendmentType = 'deadline_extension';
   else if (input.noticeKind === 'vacancy_revision') amendmentType = 'vacancy_revision';
+  else if (input.noticeKind === 'vacancy_annexure') amendmentType = 'vacancy_annexure';
   else if (/\brevised\s+(?:advertisement|advt\.?|detailed\s+notification)\b/i.test(`${input.title}\n${text.slice(0, 800)}`)) {
     amendmentType = 'revised_advertisement';
   } else if (input.noticeKind === 'corrigendum' || /\b(?:corrigendum|addendum|amendment|errata)\b/i.test(`${input.title}\n${text.slice(0, 800)}`)) {
@@ -1592,6 +2037,7 @@ export function extractStructuredNotice(
     noticeKind === 'corrigendum' ||
     noticeKind === 'deadline_extension' ||
     noticeKind === 'vacancy_revision' ||
+    noticeKind === 'vacancy_annexure' ||
     noticeKind === 'cancellation';
 
   // PDF-derived recruitment title when the portal listing anchor is generic (e.g. SBI "English (1 MB)")
@@ -1661,29 +2107,15 @@ export function extractStructuredNotice(
     uncertainFields.push('officialPdfUrl');
   }
 
-  // Advertisement Number (strict prefix required; supports colon-delimited ISRO codes like URSC:04:2026 & searches title first to prevent cross-row bleed)
+  // Advertisement Number (strict prefix + contextual filtering so government O.M./file/policy refs like 38-16/2020-DD-III are NEVER treated as advt numbers)
   let advtNumber = item.advtNumberHint?.trim() || item.structuredPayload?.advtNumber || '';
+  let nonRecruitmentReferences: DocumentReferenceClassification[] = [];
   if (!advtNumber) {
-    const advtPattern =
-      /\b(?:advt\.?|advertisement|cen|employment\s+notice|vacancy\s+notice|notification\s+no\.?|notice\s+no\.?|cat(?:egory)?\s+no\.?)\s*(?:no\.?|number|#)?[:\s-]*([A-Z0-9][A-Z0-9/\-.:()]{2,40})/gi;
-    const structuredSlashNoPattern = /\bno\.?\s*[:#-]?\s*([A-Z0-9]{1,12}[/\-:](?:[A-Z0-9]{1,12}[/\-:])?20\d{2})\b/gi;
-    const findFirstAdvt = (haystack: string): { value: string; snippet: string } | null => {
-      for (const m of [...haystack.matchAll(advtPattern), ...haystack.matchAll(structuredSlashNoPattern)]) {
-        const candidateVal = m[1].replace(/[.,;:()]+$/, '');
-        if (
-          /\d/.test(candidateVal) &&
-          !/^20\d{2}$/.test(candidateVal) &&
-          !/^(?:is|are|of|for|the|and|dated|vide)$/i.test(candidateVal)
-        ) {
-          return { value: candidateVal, snippet: m[0] };
-        }
-      }
-      return null;
-    };
-    const matchedAdvt = findFirstAdvt(item.title) ?? findFirstAdvt(combined);
-    if (matchedAdvt) {
-      advtNumber = matchedAdvt.value;
-      evidence.advtNumber = makeEvidence(advtNumber, srcUrl, matchedAdvt.snippet, method, 'high');
+    const advtRes = extractContextualRecruitmentAdvtNumber(item.title, combined);
+    nonRecruitmentReferences = advtRes.nonRecruitmentReferences;
+    if (advtRes.value) {
+      advtNumber = advtRes.value;
+      evidence.advtNumber = makeEvidence(advtNumber, srcUrl, advtRes.snippet, method, advtRes.confidence);
     } else {
       uncertainFields.push('advtNumber');
     }
@@ -1693,7 +2125,7 @@ export function extractStructuredNotice(
   extractedJob.advtNumber = advtNumber;
 
   // Canonical IBPS recruitment-cycle identifier (kept distinct from conventional advtNumber!)
-  const cycleRes = extractIbpsRecruitmentCycleId({
+  const cycleCheck = detectIbpsCycleAmbiguity({
     sourceId: source.sourceId,
     hint: item.recruitmentCycleIdHint,
     title: resolvedTitle,
@@ -1702,6 +2134,7 @@ export function extractStructuredNotice(
     officialUrl: item.officialUrl,
     bodyText: combined,
   });
+  const cycleRes = cycleCheck.resolved;
   const recruitmentCycleId = cycleRes?.canonicalId;
   const rawRecruitmentCycleId = cycleRes?.rawMatch;
   if (cycleRes) {
@@ -1712,6 +2145,16 @@ export function extractStructuredNotice(
       cycleRes.source === 'hint' ? 'official_feed' : method,
       cycleRes.confidence,
       { fieldName: 'recruitmentCycleId', location: cycleRes.source }
+    );
+  } else if (cycleCheck.ambiguous) {
+    uncertainFields.push('recruitmentCycleId');
+    evidence.recruitmentCycleId = makeEvidence(
+      '',
+      srcUrl,
+      cycleCheck.reason || `Ambiguous IBPS cycles: ${cycleCheck.conflictingCycleIds.join(', ')}`,
+      method,
+      'low',
+      { fieldName: 'recruitmentCycleId', location: 'ambiguity_conflict' }
     );
   }
 
@@ -2120,24 +2563,32 @@ export function extractStructuredNotice(
     }
   }
 
+  const vacancyBreakdown = extractVacancyBreakdown(combined, {
+    pdfPages,
+    isSupplementaryOnly: noticeKind === 'vacancy_annexure',
+  });
+
   const amendmentDetails = isCorrigendum
-    ? extractAmendmentDetails({
-        sourceId: source.sourceId,
-        title: resolvedTitle,
-        combinedText: combined,
-        officialUrl: item.officialUrl,
-        officialPdfUrl: item.officialPdfUrl,
-        contentHash: '',
-        advtNumber,
-        recruitmentCycleId,
-        rawRecruitmentCycleId,
-        noticeKind,
-        publicationDate: item.publicationDate,
-        extractedEndDate: extractedJob.applicationEndDate,
-        extractedStartDate: extractedJob.applicationStartDate,
-        extractedVacancies: extractedJob.vacancies,
-        pdfPages,
-      })
+    ? {
+        ...extractAmendmentDetails({
+          sourceId: source.sourceId,
+          title: resolvedTitle,
+          combinedText: combined,
+          officialUrl: item.officialUrl,
+          officialPdfUrl: item.officialPdfUrl,
+          contentHash: '',
+          advtNumber,
+          recruitmentCycleId,
+          rawRecruitmentCycleId,
+          noticeKind,
+          publicationDate: item.publicationDate,
+          extractedEndDate: extractedJob.applicationEndDate,
+          extractedStartDate: extractedJob.applicationStartDate,
+          extractedVacancies: extractedJob.vacancies,
+          pdfPages,
+        }),
+        ...(vacancyBreakdown ? { vacancyBreakdown } : {}),
+      }
     : undefined;
 
   return {
@@ -2148,7 +2599,7 @@ export function extractStructuredNotice(
     isCorrigendum,
     normalizedPdfUrl,
     documentClassification,
-    isSupplementaryEvidence: documentClassification.isSupplementaryEvidence,
+    isSupplementaryEvidence: documentClassification.isSupplementaryEvidence || noticeKind === 'vacancy_annexure',
     mentionedOrganization,
     importantInstructions: importantInstructions.length > 0 ? importantInstructions : undefined,
     contradictions,
@@ -2176,6 +2627,8 @@ export function extractStructuredNotice(
     usedAiExtraction: false,
     aiSummary: null,
     pdfCoverage,
+    ...(nonRecruitmentReferences.length > 0 ? { nonRecruitmentReferences } : {}),
+    ...(vacancyBreakdown ? { vacancyBreakdown } : {}),
     ...(amendmentDetails ? { amendmentDetails } : {}),
   };
 }

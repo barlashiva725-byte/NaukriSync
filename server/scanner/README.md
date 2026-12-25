@@ -18,6 +18,10 @@ This directory contains the storage-agnostic backend pipeline for discovering, v
 | `scannerService.ts` | Full orchestrator (`runDiscoveryPipeline`), redirect-validated `fetchWithRetry`, `InMemoryScannerRepository`, and legacy `dryRunScanSource` helper. |
 | `networkGuard.ts` | DNS-rebinding protection (public-IP pinning), TLS 1.2+, streaming byte caps, and bounded `gzip`/`deflate`/`br` decompression (`maxOutputLength: maxResponseBytes`) with `Accept-Encoding: identity` default. |
 | `sourceIntelligence.ts` | Phase 4.11 evidence-backed official source intelligence overlay built on `OFFICIAL_SOURCES`, recording classifications, `robots.txt` observations, independent `officialIdentityVerified` and per-path `pathPermissions`, adapter capabilities, duplicate detection, and fail-closed discovery gating (`autoPublishAllowed: false`). |
+| `ocrAdapter.ts` | Major Phase 4.12 modular OCR adapter interface (`UnavailableOcrAdapter` default), `native_pdf_text` vs `ocr_derived_text` vs `ai_interpreted` provenance separation, duplicate/low-confidence/language checks, and 5-engine OCR technology evaluation (`autoVerifyAllowed: false` on OCR output). |
+| `sourceHealth.ts` | Major Phase 4.12 source health state machine (10 distinct health states, consecutive-failure tracking so a single error never disables a source) and declarative scheduling metadata (`schedulerActive: false`) for future Major Phase 4.14 readiness. |
+| `sourceCoverageAudit.ts` | Major Phase 4.12 read-only 36-source live audit matrix (2026-12-25) and declarative automation plan overlay keeping `src/data/officialSources.ts` untouched. |
+| `candidateSources.ts` | Separate catalog of 22 candidate additional official Indian government recruitment portals strictly isolated from the frozen 36 sources (`allowAutomatedDiscovery: false`, `autoPublishAllowed: false`). |
 
 ## Verification Rules (Enforced Automatically)
 
@@ -83,6 +87,24 @@ This directory contains the storage-agnostic backend pipeline for discovering, v
 - **Known limitations & manual-review cases**:
   - Ambiguous/unmatched amendments, conflicting dates/vacancies, post-deadline extensions, scanned/image-only PDFs, and blocked/restricted sources (`src-upsc`, `src-indiapost`, `src-tspsc`, `src-rbi`, `src-icar`, `src-rrb`) remain conservatively held for manual review. `autoPublishAllowed` remains `false` for all 36 sources.
 
+## Official Six-Major-Phase Roadmap
+
+1. **Major Phase 4.11 – Source intelligence** (Complete.)
+2. **Major Phase 4.12 – Full source coverage** (Partially complete. — all 36 sources audited read-only, separate 22-candidate catalog, OCR adapter interface & evaluation, 10-state health model, and IBPS ambiguity hardening implemented; 6/36 remain Phase 4.11 eligible while restricted/unreachable/SPA sources remain conservatively fail-closed)
+3. **Major Phase 4.13 – Complete automated pipeline** (Complete. locally on offline fixtures + read-only live checks; no production Firestore writes or cloud deployment)
+4. **Major Phase 4.14 – Daily automation** (Not started.)
+5. **Major Phase 4.15 – Personalized notifications** (Not started.)
+6. **Major Phase 4.16 – Production readiness** (Not started.)
+
+## Major Phase 4.13 — IBPS Adapter Hygiene & End-to-End Pipeline Audit
+
+- **Contextual O.M. vs advertisement filtering (`extractor.ts`)**: `classifyDocumentReference()` and `extractContextualRecruitmentAdvtNumber()` separate government Office Memoranda, file numbers, circulars, policies, and statutory/court orders (e.g., `38-16/2020-DD-III`, `F. No. ...`) into `nonRecruitmentReferences` while preserving legitimate and unfamiliar advertisement formats (`URSC:04:2026`, `CRPD/SCO/2026-27/32`, `ENG/2026/01-SPECIAL`).
+- **IBPS caution & mega-menu exclusion (`portalAdapters.ts`)**: `isIbpsCautionOrNavNotice()` and `classifyIbpsListingItem()` exclude trademark/proprietary-rights caution notices, fake-offer warnings, and concatenated navigation anchors (`-->`, `OVERVIEW CAREERS TENDERS...`) while retaining genuine CRP listings, corrigenda, PwD clarifications, and vacancy annexures.
+- **Vacancy annexure handling (`extractor.ts`, `verifier.ts`, `portalAdapters.ts`)**: Recognizes `vacancy_annexure` separately from proforma/certificate annexures; `extractVacancyBreakdown()` separates `declaredTotal` from `categoryWise`, `stateWise`, `regionWise`, `bankWise`, and `postWise` entries (never double-adding supplementary counts and flagging mismatches); verifier never auto-publishes an annexure as a standalone job.
+- **Single bounded IBPS detail-page budget (`portalAdapters.ts`, `twoHopHtmlAdapter.ts`)**: Shares one `maxDetailPagesPerRun` budget across `/index.php/crp-updates/` (primary) and `/index.php/recruitment/` (secondary), fetches parent CRP pages before corrigenda/annexures via `prioritizeDetailItem`, deduplicates detail URLs across hubs, and records overflow URLs in `deferredDetailUrls`.
+- **Cross-run persistence & recovery (`scannerConfig.ts`, `firestoreScannerRepository.ts`, `scannerService.ts`)**: Added `listAmendments`, `saveAmendment`, `listOriginalSnapshots`, and `saveOriginalSnapshot` hooks (`scanAmendments`, `scanOriginalSnapshots` collections) implemented in both `InMemoryScannerRepository` and `FirestoreScannerRepository` (zero `firebase-admin` imports). Stabilized `computeNoticeHash()` and `slugifyJobId()` with `recruitmentCycleId`, copied `recruitmentCycleId` into `OriginalJobSnapshot`, isolated individual `sweepExpiredJobs` write failures so matching/alerts continue, and hoisted per-source counters so mid-source errors preserve counts with `status: 'partial'`.
+- **Four-state matching classification (`matchingService.ts`)**: Explicitly emits `eligible`, `potentially_eligible`, `ineligible`, and `insufficient_information` (when mandatory profile fields are missing and zero mandatory failures exist).
+
 ## Running Automated Tests Locally
 
 ```bash
@@ -95,6 +117,8 @@ npx tsx scripts/test-phase412-live-validation.ts
 npx tsx scripts/test-phase413-extraction.ts
 npx tsx scripts/test-phase414-reconciliation.ts
 npx tsx scripts/test-phase415-cycle-ordering.ts
+npx tsx scripts/test-major-phase413-audit.ts
+npx tsx scripts/test-major-phase412-coverage.ts
 ```
 
 ## Notes

@@ -376,40 +376,221 @@ export const IBPS_CRP_SECTION_URLS: readonly string[] = [
 ];
 
 const IBPS_DETAIL_SLUG_RE =
-  /\/index\.php\/(?!recruitment\/?$|home\/?$|faq|about|contact|mock|crp-updates\/?$|policies|tenders|careers)(?:crp|common-recruitment|recruitment-|management-trainees-|specialist-officers-|clerical-cadre-|regional-rural-bank-|so-|po-|clerk-|rrb-)[^/?#]*/i;
+  /\/index\.php\/(?!recruitment\/?$|home\/?$|faq|about|contact|mock|crp-updates\/?$|policies|tenders|careers|gallery|academics|services)(?:crp|common-recruitment|recruitment-|management-trainees-|specialist-officers-|clerical-cadre-|regional-rural-bank-|so-|po-|clerk-|rrb-)[^/?#]*/i;
 
 const IBPS_NON_RECRUITMENT_RE =
-  /\b(?:tender|license|renewal|faq|mock[\s-]*test|score\s*card|result|response\s+sheet|archive)\b/i;
+  /\b(?:tender|license|renewal|faq|mock[\s-]*test|score\s*card|scores?\s+of\s+online|view\s+your\s+scores?|result|combined\s+result|provisional\s+allotment|response\s+sheet|archive|annual\s+report|rti|grievance|privacy\s+policy|disclaimer|sitemap|client\s+list)\b/i;
 
-const ibpsTwoHop = createTwoHopHtmlAdapter({
-  adapterId: 'ibps-two-hop',
-  sourceIds: ['src-ibps'],
-  detailUrlPattern: IBPS_DETAIL_SLUG_RE,
-  listingItemFilter: (item) => {
-    const combined = `${item.title} ${item.officialUrl} ${item.officialPdfUrl}`;
-    if (/\/index\.php\/(?:recruitment|home|crp-updates)\/?$|\/about|\/contact|\/calendar|\/tenders/i.test(item.officialUrl)) {
-      return false;
+const IBPS_POST_EXAM_SCORE_RE =
+  /\b(?:scores?\s+of\s+online\s+(?:preliminary|main|single|cwe)|view\s+your\s+scores?|online\s+(?:preliminary|main)\s+exam(?:ination)?\s+result|provisional\s+allotment\s+(?:under|list)|combined\s+result\s+for)\b/i;
+
+const IBPS_DATED_ENTRY_RE = /\b\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+(?:20)?\d{2}\b/gi;
+
+/**
+ * Splits concatenated multi-entry IBPS anchor labels joined by em-dash/pipe
+ * (e.g. `"23 Dec 26 Scores of Online ... — 29 Sep 2026 Corrigendum ..."`).
+ * Returns the segment matching the PDF filename/cycle when unambiguous, or the
+ * first segment if distinct dated items are jammed together, avoiding cross-notice
+ * title pollution.
+ */
+export function sanitizeIbpsConcatenatedTitle(
+  rawTitle: string,
+  pdfUrl?: string
+): { title: string; wasConcatenated: boolean; segments: string[] } {
+  const cleaned = (rawTitle ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return { title: '', wasConcatenated: false, segments: [] };
+  const dateMatches = cleaned.match(IBPS_DATED_ENTRY_RE) ?? [];
+  const rawSegments = cleaned.split(/\s+[—–|]\s+/).map((s) => s.trim()).filter((s) => s.length >= 6);
+  if (rawSegments.length < 2 || dateMatches.length < 2) {
+    return { title: cleaned, wasConcatenated: false, segments: [cleaned] };
+  }
+
+  // Prefer the segment whose CRP cycle token matches the PDF filename when available
+  if (pdfUrl) {
+    const fileLower = decodeURIComponent(pdfUrl).toLowerCase();
+    const pdfTokens = fileLower
+      .split(/[/_.\-]+/)
+      .filter((t) => t.length >= 3 && /^(?:csa|po|mt|clerk|clerks|spl|rrb|rrbs|corrigend|vacanc|addend|xv|xvi|xiv|xiii)$/.test(t));
+    if (pdfTokens.length > 0) {
+      let bestSeg = '';
+      let bestScore = 0;
+      for (const seg of rawSegments) {
+        const segLower = seg.toLowerCase();
+        const score = pdfTokens.reduce((acc, tok) => acc + (segLower.includes(tok) ? 1 : 0), 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestSeg = seg;
+        }
+      }
+      if (bestScore >= 2 && bestSeg) {
+        return { title: bestSeg, wasConcatenated: true, segments: rawSegments };
+      }
     }
-    if (IBPS_NON_RECRUITMENT_RE.test(combined) && !/\b(?:corrigend|detailed[\s_-]*notification|advt)\b/i.test(combined)) {
-      return false;
+  }
+
+  return { title: rawSegments[0], wasConcatenated: true, segments: rawSegments };
+}
+
+const IBPS_CAUTION_RE =
+  /\b(?:caution\s+notice|trade\s*mark\s+caution|proprietary\s+rights|misuse\s+of\s+ibps|fake\s+(?:website|offer|call\s*letter|recruitment|job|appointment|email|sms)|beware\s+of|scam|impersonat(?:e|ion|ing)|fraudulent|unauthori[sz]ed\s+(?:use|website|agency|agencies|person|persons))\b/i;
+
+const IBPS_NAV_TOKENS_RE =
+  /\b(?:overview|careers|tenders|highlights|academics|gallery|services|about\s+us|contact\s+us|mock\s+test|client\s+list|privacy\s+policy|vision\s*&?\s*mission)\b/gi;
+
+const IBPS_VACANCY_ANNEXURE_RE =
+  /\bannexure[\s\-_]*[a-z0-9ivx]*\b.{0,60}\b(?:vacanc|bank[\s_-]*wise|state[\s_-]*wise|region[\s_-]*wise|category[\s_-]*wise|post[\s_-]*wise|indicative|tentative)|\b(?:vacanc|bank[\s_-]*wise|state[\s_-]*wise|region[\s_-]*wise|category[\s_-]*wise|post[\s_-]*wise)\b.{0,60}\bannexure/i;
+
+const IBPS_NON_VACANCY_ANNEXURE_RE =
+  /\b(?:proforma|certificate|undertaking|declaration|scribe|disability\s+form|specimen|syllabus|exam(?:ination)?\s+cent(?:re|er)|venue|biometric|guidelines?\s+for\s+scanning|format\s+of)\b/i;
+
+export type IbpsListingClass =
+  | 'recruitment_parent'
+  | 'corrigendum_or_update'
+  | 'vacancy_annexure'
+  | 'excluded_caution'
+  | 'excluded_nav'
+  | 'excluded_non_recruitment';
+
+/**
+ * Detects IBPS caution/trademark notices and mega-menu/navigation bar anchor leaks
+ * observed during live Phase 4.12–4.15 read-only audits.
+ */
+export function isIbpsCautionOrNavNotice(item: Pick<RawFeedItem, 'title' | 'officialUrl' | 'officialPdfUrl' | 'summaryText'>): boolean {
+  const title = (item.title ?? '').trim();
+  const urlAndPdf = `${item.officialUrl ?? ''} ${item.officialPdfUrl ?? ''}`;
+  const titleAndUrls = `${title} ${urlAndPdf}`;
+
+  if (IBPS_CAUTION_RE.test(titleAndUrls)) return true;
+  if (/-->/.test(title)) return true;
+
+  const crpLabelCount = (title.match(/\bCRP\s*[-–]\s*(?:RRBs?|CLERKS?|CSA|PO|MT|SPL|SO)/gi) ?? []).length;
+  if (crpLabelCount >= 3) return true;
+
+  const navMatches = title.match(IBPS_NAV_TOKENS_RE) ?? [];
+  const distinctNavTokens = new Set(navMatches.map((t) => t.toLowerCase().replace(/\s+/g, ' ')));
+  if (distinctNavTokens.size >= 2) return true;
+  if (title.length > 240 && distinctNavTokens.size >= 1) return true;
+
+  // Bare single-word nav/info anchors without a recruitment PDF
+  if (
+    !item.officialPdfUrl &&
+    /^(?:overview|careers|tenders|highlights|academics|gallery|services|about|contact|home|faq|updates?|archive|notices?)$/i.test(title)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Classifies an IBPS listing item so genuine CRP parent advertisements, corrigenda/updates,
+ * and vacancy annexures are retained while caution notices, nav leaks, and generic pages are excluded.
+ */
+export function classifyIbpsListingItem(
+  item: Pick<RawFeedItem, 'title' | 'officialUrl' | 'officialPdfUrl' | 'summaryText'>
+): IbpsListingClass {
+  const sanitized = sanitizeIbpsConcatenatedTitle(item.title ?? '', item.officialPdfUrl);
+  const title = sanitized.title;
+  const urlAndPdf = `${item.officialUrl ?? ''} ${item.officialPdfUrl ?? ''}`;
+  const combined = `${title} ${urlAndPdf}`;
+
+  if (IBPS_CAUTION_RE.test(combined)) return 'excluded_caution';
+  if (isIbpsCautionOrNavNotice({ ...item, title })) return 'excluded_nav';
+  if (IBPS_POST_EXAM_SCORE_RE.test(combined)) return 'excluded_non_recruitment';
+
+  if (
+    /\/index\.php\/(?:recruitment|home|crp-updates|about|contact|calendar|tenders|policies|gallery|academics|careers|services)\/?$/i.test(
+      item.officialUrl
+    )
+  ) {
+    return 'excluded_non_recruitment';
+  }
+
+  const isExplicitAnnexure = /\bannexure\b/i.test(combined);
+  if (isExplicitAnnexure) {
+    if (IBPS_VACANCY_ANNEXURE_RE.test(combined) && !IBPS_NON_VACANCY_ANNEXURE_RE.test(combined)) {
+      return 'vacancy_annexure';
     }
-    if (/annexure/i.test(item.officialPdfUrl) && !/\b(?:corrigend|detailed[\s_-]*notification)\b/i.test(item.officialPdfUrl)) {
-      return false;
+    if (!/\b(?:corrigend|addend|amendment|detailed[\s_-]*notification|advt)\b/i.test(combined)) {
+      return 'excluded_non_recruitment';
     }
-    return (
-      Boolean(item.officialPdfUrl) ||
-      IBPS_DETAIL_SLUG_RE.test(item.officialUrl) ||
-      /\b(?:crp|po|clerk|csa|so|rrb|specialist|management-trainees|recruitment|advt|corrigend|notification)\b/i.test(
-        combined
-      )
+  }
+
+  const isRecruitmentCore =
+    /\b(?:corrigend|addend|amendment|detailed[\s_-]*notification|advt\.?|extension|revised\s+(?:notification|advt|vacanc)|clarification\s+for\s+pwd)\b/i.test(
+      combined
     );
-  },
-  detailPdfFilter: (pdf) =>
-    isRecruitmentNoticePdf(pdf) &&
-    !/\b(?:tender|red\s*hat|license|annexure)\b/i.test(`${pdf.label} ${pdf.url}`),
-  maxDetailPages: 6,
-  maxPdfsPerDetailPage: 6,
-});
+
+  if (IBPS_NON_RECRUITMENT_RE.test(combined) && !isRecruitmentCore) {
+    return 'excluded_non_recruitment';
+  }
+
+  if (/\b(?:corrigend|addend|amendment|extension|revised|clarification|pwd|date\s+extended)\b/i.test(combined)) {
+    return 'corrigendum_or_update';
+  }
+
+  if (
+    IBPS_DETAIL_SLUG_RE.test(item.officialUrl) ||
+    /\b(?:detailed[\s_-]*notification|common\s+recruitment\s+process|crp[\s\-_]*(?:po|mt|clerk|csa|spl|so|rrb)|management[\s_-]*trainees|specialist[\s_-]*officers|clerical[\s_-]*cadre|regional[\s_-]*rural[\s_-]*bank|recruitment\s+of|notification\s+for|advt\.?)\b/i.test(
+      combined
+    )
+  ) {
+    return 'recruitment_parent';
+  }
+
+  return 'excluded_non_recruitment';
+}
+
+/**
+ * Detail-page priority rank so parent CRP advertisements are fetched BEFORE
+ * corrigenda/updates and supplementary vacancy annexures within a single bounded budget.
+ */
+export function getIbpsDetailPriority(item: RawFeedItem): number {
+  const cls = classifyIbpsListingItem(item);
+  if (cls === 'recruitment_parent') {
+    return /detailed[\s_-]*notification|common[\s_-]*recruitment/i.test(`${item.title} ${item.officialUrl}`) ? 0 : 1;
+  }
+  if (cls === 'corrigendum_or_update') return 2;
+  if (cls === 'vacancy_annexure') return 3;
+  return 4;
+}
+
+function isIbpsDetailPdfAllowed(pdf: { url: string; label: string }): boolean {
+  const sanitizedLabel = sanitizeIbpsConcatenatedTitle(pdf.label, pdf.url).title;
+  const combined = `${sanitizedLabel} ${pdf.url}`;
+  if (IBPS_CAUTION_RE.test(combined)) return false;
+  if (IBPS_POST_EXAM_SCORE_RE.test(combined)) return false;
+  if (/\b(?:tender|red\s*hat|license|renewal)\b/i.test(combined)) return false;
+  if (/\bannexure\b/i.test(combined)) {
+    return IBPS_VACANCY_ANNEXURE_RE.test(combined) && !IBPS_NON_VACANCY_ANNEXURE_RE.test(combined);
+  }
+  return isRecruitmentNoticePdf({ url: pdf.url, label: sanitizedLabel });
+}
+
+function createIbpsTwoHop(
+  maxDetailPages: number,
+  excludeUrls?: ReadonlySet<string>
+): SourceAdapter {
+  return createTwoHopHtmlAdapter({
+    adapterId: 'ibps-two-hop',
+    sourceIds: ['src-ibps'],
+    detailUrlPattern: IBPS_DETAIL_SLUG_RE,
+    listingItemFilter: (item) => {
+      if (excludeUrls && excludeUrls.has(item.officialUrl.toLowerCase().replace(/\/+$/, ''))) {
+        return false;
+      }
+      const cls = classifyIbpsListingItem(item);
+      return cls === 'recruitment_parent' || cls === 'corrigendum_or_update' || cls === 'vacancy_annexure';
+    },
+    prioritizeDetailItem: getIbpsDetailPriority,
+    detailPdfFilter: isIbpsDetailPdfAllowed,
+    maxDetailPages,
+    maxPdfsPerDetailPage: 6,
+  });
+}
+
+function normUrlKey(url: string): string {
+  return (url ?? '').trim().toLowerCase().replace(/\/+$/, '');
+}
 
 export const ibpsAdapter: SourceAdapter = {
   adapterId: 'ibps-two-hop',
@@ -418,25 +599,48 @@ export const ibpsAdapter: SourceAdapter = {
     source: ScanSourceRecord,
     ctx: AdapterExecutionContext
   ): Promise<AdapterDiscoveryResult> {
-    const primary = await ibpsTwoHop.discover(source, ctx);
+    const totalDetailBudget = Math.max(0, Math.min(ctx.maxDetailPagesPerRun, 6));
+    const isDefaultRecruitmentEntry = /\/index\.php\/recruitment\/?$/i.test(source.officialRecruitmentPage);
     const shouldCheckCrpHub =
-      /\/index\.php\/recruitment\/?$/i.test(source.officialRecruitmentPage) &&
-      isAllowedOfficialUrl(IBPS_CRP_UPDATES_URL, ctx.allowedHostnames);
-    if (!shouldCheckCrpHub) return primary;
+      isDefaultRecruitmentEntry && isAllowedOfficialUrl(IBPS_CRP_UPDATES_URL, ctx.allowedHostnames);
 
-    const crpHub = await ibpsTwoHop.discover(
+    if (!shouldCheckCrpHub) {
+      return createIbpsTwoHop(totalDetailBudget).discover(source, ctx);
+    }
+
+    // Single shared bounded detail-page budget: prioritize /index.php/crp-updates/ (active CRP hub) FIRST,
+    // then spend only the remaining budget on /index.php/recruitment/ excluding already-seen URLs.
+    const crpHub = await createIbpsTwoHop(totalDetailBudget).discover(
       { ...source, officialRecruitmentPage: IBPS_CRP_UPDATES_URL },
       ctx
     );
-    const combined = dedupeItemsByUrl([...crpHub.items, ...primary.items], ctx.maxNoticesPerSource);
+
+    const seenUrls = new Set<string>();
+    for (const item of crpHub.items) {
+      if (item.officialUrl) seenUrls.add(normUrlKey(item.officialUrl));
+      if (item.officialPdfUrl) seenUrls.add(normUrlKey(item.officialPdfUrl));
+    }
+
+    const remainingBudget = Math.max(0, totalDetailBudget - crpHub.detailPagesFetched);
+    const secondary = await createIbpsTwoHop(remainingBudget, seenUrls).discover(
+      source,
+      { ...ctx, maxDetailPagesPerRun: remainingBudget }
+    );
+
+    const combined = dedupeItemsByUrl([...crpHub.items, ...secondary.items], ctx.maxNoticesPerSource);
+    const deferredDetailUrls = Array.from(
+      new Set([...(crpHub.deferredDetailUrls ?? []), ...(secondary.deferredDetailUrls ?? [])])
+    );
+
     return makeEmptyAdapterResult('ibps-two-hop', {
       items: combined,
-      blockedReason: primary.blockedReason || crpHub.blockedReason,
-      policySkippedReason: combined.length === 0 ? (crpHub.policySkippedReason || primary.policySkippedReason) : undefined,
-      layoutDrift: combined.length === 0 && primary.layoutDrift && crpHub.layoutDrift,
-      healthIssue: combined.length === 0 ? (crpHub.healthIssue || primary.healthIssue) : null,
-      warnings: [...primary.warnings, ...crpHub.warnings],
-      detailPagesFetched: primary.detailPagesFetched + crpHub.detailPagesFetched,
+      blockedReason: crpHub.blockedReason || secondary.blockedReason,
+      policySkippedReason: combined.length === 0 ? (crpHub.policySkippedReason || secondary.policySkippedReason) : undefined,
+      layoutDrift: combined.length === 0 && crpHub.layoutDrift && secondary.layoutDrift,
+      healthIssue: combined.length === 0 ? (crpHub.healthIssue || secondary.healthIssue) : null,
+      warnings: [...crpHub.warnings, ...secondary.warnings],
+      detailPagesFetched: crpHub.detailPagesFetched + secondary.detailPagesFetched,
+      ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
     });
   },
 };

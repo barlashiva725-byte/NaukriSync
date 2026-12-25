@@ -118,17 +118,20 @@ export function computeStableIdentityKey(input: {
 export function computeNoticeHash(input: {
   sourceId: string;
   advtNumber: string;
+  recruitmentCycleId?: string;
   title: string;
   officialUrl: string;
   officialPdfUrl?: string;
 }): string {
   const canonicalTarget = normalizeOfficialPdfUrl(input.officialPdfUrl || input.officialUrl);
   const normAdvt = normalizeAdvtNumber(input.advtNumber);
+  const normCycle = normalizeRecruitmentCycleId(input.recruitmentCycleId);
+  const stableId = normAdvt || normCycle;
   const normalized = [
     input.sourceId.trim().toLowerCase(),
-    normAdvt || input.advtNumber.trim().toLowerCase(),
-    // Use stable identifier instead of mutable title whenever advtNumber is present
-    normAdvt ? '' : input.title.trim().toLowerCase().replace(/\s+/g, ' '),
+    stableId || input.advtNumber.trim().toLowerCase(),
+    // Use stable identifier instead of mutable title whenever advtNumber or recruitmentCycleId is present
+    stableId ? '' : input.title.trim().toLowerCase().replace(/\s+/g, ' '),
     canonicalTarget || input.officialUrl.trim().toLowerCase(),
   ].join('|');
   return createHash('sha256').update(normalized).digest('hex');
@@ -405,6 +408,7 @@ export class InMemoryScannerRepository implements ScannerRepository {
   public readonly amendments = new Map<string, AmendmentRecord>();
   public readonly originalSnapshots = new Map<string, OriginalJobSnapshot>();
   public readonly scanRuns: ScanRunRecord[] = [];
+  public readonly deferredDetailUrls = new Map<string, string[]>();
   public readonly users: RegisteredUserRecord[];
   public readonly savedAlerts = new Map<string, DailyUserAlert>();
 
@@ -450,6 +454,37 @@ export class InMemoryScannerRepository implements ScannerRepository {
 
   async recordScanRun(run: ScanRunRecord): Promise<void> {
     this.scanRuns.push(run);
+  }
+
+  async listDeferredDetailUrls(sourceId: string): Promise<string[]> {
+    return [...(this.deferredDetailUrls.get(sourceId) ?? [])];
+  }
+
+  async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
+    const unique = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean)));
+    if (unique.length === 0) {
+      this.deferredDetailUrls.delete(sourceId);
+    } else {
+      this.deferredDetailUrls.set(sourceId, unique);
+    }
+  }
+
+  async listAmendments(): Promise<AmendmentRecord[]> {
+    return Array.from(this.amendments.values());
+  }
+
+  async saveAmendment(record: AmendmentRecord): Promise<void> {
+    this.amendments.set(record.amendmentKey, record);
+  }
+
+  async listOriginalSnapshots(): Promise<OriginalJobSnapshot[]> {
+    return Array.from(this.originalSnapshots.values());
+  }
+
+  async saveOriginalSnapshot(snapshot: OriginalJobSnapshot): Promise<void> {
+    if (!this.originalSnapshots.has(snapshot.jobId)) {
+      this.originalSnapshots.set(snapshot.jobId, snapshot);
+    }
   }
 
   async listRegisteredUsers(): Promise<RegisteredUserRecord[]> {
@@ -513,7 +548,11 @@ function materializeJobRecord(
   const generatedId =
     ext.id && /^[a-zA-Z0-9_-]{3,100}$/.test(ext.id)
       ? ext.id
-      : slugifyJobId(source.shortCode || source.sourceId, candidate.advtNumber || candidate.title, candidate.publicationDate || today);
+      : slugifyJobId(
+          source.shortCode || source.sourceId,
+          candidate.advtNumber || candidate.recruitmentCycleId || candidate.title,
+          candidate.publicationDate || today
+        );
 
   const evidenceKeys = Object.keys(candidate.evidence ?? {});
   const evidenceSummary =
@@ -785,7 +824,8 @@ export async function runDiscoveryPipeline(
 
   const createAdapterContext = (
     allowedHostnames: ReadonlySet<string>,
-    sourceFetchFn: typeof fetch
+    sourceFetchFn: typeof fetch,
+    resumeDeferredUrls?: readonly string[]
   ): AdapterExecutionContext => {
     const checkRobotsAndRateLimit = async (
       url: string,
@@ -841,6 +881,7 @@ export async function runDiscoveryPipeline(
       allowedHostnames,
       maxDetailPagesPerRun,
       maxNoticesPerSource: SCANNER_CONFIG.http.maxNoticesPerSource,
+      ...(resumeDeferredUrls && resumeDeferredUrls.length > 0 ? { resumeDeferredUrls } : {}),
       prepareRequest: (url: string) => checkRobotsAndRateLimit(url, false),
       fetchText: async (url: string, fetchOpts?: { maxResponseBytes?: number }) => {
         const maxBytes = fetchOpts?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
@@ -872,12 +913,17 @@ export async function runDiscoveryPipeline(
   const existingJobs = await repository.listExistingJobs();
   const jobsById = new Map(existingJobs.map((j) => [j.id, j]));
   const knownHashes = await repository.listKnownContentHashes();
-  const inMemoryRepo = repository instanceof InMemoryScannerRepository ? repository : null;
+  const loadedAmendments = repository.listAmendments
+    ? await repository.listAmendments()
+    : [];
+  const loadedSnapshots = repository.listOriginalSnapshots
+    ? await repository.listOriginalSnapshots()
+    : [];
   const amendmentMap = new Map<string, AmendmentRecord>(
-    inMemoryRepo ? Array.from(inMemoryRepo.amendments.entries()) : []
+    loadedAmendments.map((a) => [a.amendmentKey, a])
   );
   const originalSnapshotMap = new Map<string, OriginalJobSnapshot>(
-    inMemoryRepo ? Array.from(inMemoryRepo.originalSnapshots.entries()) : []
+    loadedSnapshots.map((s) => [s.jobId, s])
   );
   const knownAmendmentKeys = new Set<string>(amendmentMap.keys());
   const latestAppliedAmendmentDateByJobId = new Map<string, string>();
@@ -889,12 +935,17 @@ export async function runDiscoveryPipeline(
       }
     }
   }
-  const captureOriginalSnapshot = (job: JobNotification, originalListingTitle?: string) => {
+  const captureOriginalSnapshot = async (
+    job: JobNotification,
+    originalListingTitle?: string,
+    recruitmentCycleId?: string
+  ) => {
     if (originalSnapshotMap.has(job.id)) return;
     const snap: OriginalJobSnapshot = {
       jobId: job.id,
       sourceId: job.sourceId,
       advtNumber: job.advtNumber,
+      ...(recruitmentCycleId ? { recruitmentCycleId } : {}),
       title: job.title,
       ...(originalListingTitle && originalListingTitle !== job.title ? { originalListingTitle } : {}),
       applicationStartDate: job.applicationStartDate,
@@ -906,15 +957,15 @@ export async function runDiscoveryPipeline(
       capturedAt: now.toISOString(),
     };
     originalSnapshotMap.set(job.id, snap);
-    if (inMemoryRepo && !dryRun) {
-      inMemoryRepo.originalSnapshots.set(job.id, snap);
+    if (!dryRun && repository.saveOriginalSnapshot) {
+      await repository.saveOriginalSnapshot(snap);
     }
   };
-  const saveAmendmentRecord = (record: AmendmentRecord) => {
+  const saveAmendmentRecord = async (record: AmendmentRecord) => {
     amendmentMap.set(record.amendmentKey, record);
     knownAmendmentKeys.add(record.amendmentKey);
-    if (inMemoryRepo && !dryRun) {
-      inMemoryRepo.amendments.set(record.amendmentKey, record);
+    if (!dryRun && repository.saveAmendment) {
+      await repository.saveAmendment(record);
     }
   };
   const applyResolvedPendingAmendments = async (parentJob: JobNotification): Promise<number> => {
@@ -944,9 +995,12 @@ export async function runDiscoveryPipeline(
             ? 'deadline_extension'
             : pending.amendmentType === 'vacancy_revision'
             ? 'vacancy_revision'
+            : pending.amendmentType === 'vacancy_annexure'
+            ? 'vacancy_annexure'
             : 'corrigendum',
         verificationStatus: 'Pending Verification',
         publicationDate: pending.amendmentPublicationDate,
+        ...(pending.vacancyBreakdown ? { vacancyBreakdown: pending.vacancyBreakdown } : {}),
         amendmentDetails: {
           sourceId: pending.sourceId,
           contentHash: pending.contentHash,
@@ -967,6 +1021,7 @@ export async function runDiscoveryPipeline(
           revisedApplicationEndDate: pending.revisedApplicationEndDate,
           previousVacancies: pending.previousVacancies,
           revisedVacancies: pending.revisedVacancies,
+          ...(pending.vacancyBreakdown ? { vacancyBreakdown: pending.vacancyBreakdown } : {}),
           otherChangedFields: pending.otherChangedFields,
           evidencePageNumber: pending.evidencePageNumber,
           evidenceSnippet: pending.evidenceSnippet,
@@ -991,7 +1046,7 @@ export async function runDiscoveryPipeline(
         latestAppliedAmendmentDateByJobId,
       });
       if (recon.action === 'corrigendum_ambiguous') {
-        saveAmendmentRecord({
+        await saveAmendmentRecord({
           ...pending,
           linkStatus: 'ambiguous_multiple_parents',
           candidateParentIds: recon.candidateParentIds,
@@ -1002,7 +1057,7 @@ export async function runDiscoveryPipeline(
         continue;
       }
       if (recon.updatedFields) {
-        captureOriginalSnapshot(current);
+        await captureOriginalSnapshot(current, undefined, pending.recruitmentCycleId);
         const mergedNote = mergeVerificationNotes(
           current.verificationNotes ?? '',
           recon.updatedFields.verificationNotes ?? '',
@@ -1043,7 +1098,7 @@ export async function runDiscoveryPipeline(
           candidateParentIds: [updatedJob.id],
           appliedToParent: !(recon.conflicts && recon.conflicts.length > 0),
         };
-        saveAmendmentRecord(updatedAmendment);
+        await saveAmendmentRecord(updatedAmendment);
         if (updatedAmendment.appliedToParent && updatedAmendment.amendmentPublicationDate) {
           const prevDt = latestAppliedAmendmentDateByJobId.get(updatedJob.id) ?? '';
           if (!prevDt || updatedAmendment.amendmentPublicationDate > prevDt) {
@@ -1145,11 +1200,22 @@ export async function runDiscoveryPipeline(
     }
 
     const sourceFetchFn = getFetchForSource(source.sourceId, allowedHosts);
+    let srcChecked = 0;
+    let srcNew = 0;
+    let srcCorr = 0;
+    let srcDup = 0;
+    let srcVerified = 0;
+    let srcPending = 0;
+    let srcDetailPagesFetched: number | undefined;
+    let srcDeferredDetailUrls: string[] | undefined;
 
     try {
       const adapter = resolveSourceAdapter(source);
       resolvedAdapterId = adapter.adapterId;
-      const adapterCtx = createAdapterContext(allowedHosts, sourceFetchFn);
+      const priorDeferredUrls = repository.listDeferredDetailUrls
+        ? await repository.listDeferredDetailUrls(source.sourceId)
+        : [];
+      const adapterCtx = createAdapterContext(allowedHosts, sourceFetchFn, priorDeferredUrls);
       const discovery = await adapter.discover(source, adapterCtx);
 
       if (discovery.policySkippedReason) {
@@ -1222,11 +1288,13 @@ export async function runDiscoveryPipeline(
 
       const rawItems: RawFeedItem[] = discovery.items;
       const runWarnings: string[] = [...discovery.warnings];
-      let srcNew = 0;
-      let srcCorr = 0;
-      let srcDup = 0;
-      let srcVerified = 0;
-      let srcPending = 0;
+      srcChecked = rawItems.length;
+      srcDetailPagesFetched = discovery.detailPagesFetched;
+      srcDeferredDetailUrls = discovery.deferredDetailUrls;
+
+      if (!dryRun && repository.saveDeferredDetailUrls) {
+        await repository.saveDeferredDetailUrls(source.sourceId, discovery.deferredDetailUrls ?? []);
+      }
 
       // Phase 4.15 deterministic batch processing:
       // 1. Extract all candidate advertisements and amendments first.
@@ -1416,6 +1484,7 @@ export async function runDiscoveryPipeline(
         const contentHash = computeNoticeHash({
           sourceId: source.sourceId,
           advtNumber: extraction.advtNumber,
+          recruitmentCycleId: extraction.recruitmentCycleId,
           title: resolvedTitle,
           officialUrl: rawItem.officialUrl,
           officialPdfUrl: rawItem.officialPdfUrl,
@@ -1460,6 +1529,8 @@ export async function runDiscoveryPipeline(
           contradictions: extraction.contradictions,
           aiWarnings: extraction.aiWarnings,
           pdfCoverage: extraction.pdfCoverage,
+          ...(extraction.vacancyBreakdown ? { vacancyBreakdown: extraction.vacancyBreakdown } : {}),
+          ...(extraction.nonRecruitmentReferences ? { nonRecruitmentReferences: extraction.nonRecruitmentReferences } : {}),
         };
 
         if (extraction.noticeKind === 'post_application_notice') {
@@ -1497,6 +1568,7 @@ export async function runDiscoveryPipeline(
         entry.candidate.isCorrigendum ||
         entry.candidate.noticeKind === 'deadline_extension' ||
         entry.candidate.noticeKind === 'vacancy_revision' ||
+        entry.candidate.noticeKind === 'vacancy_annexure' ||
         entry.candidate.noticeKind === 'cancellation';
 
       const parentEntries = preparedEntries.filter((e) => !isEntryAmendment(e));
@@ -1594,7 +1666,11 @@ export async function runDiscoveryPipeline(
         }
         jobsById.set(jobRecord.id, jobRecord);
         knownHashes.add(contentHash);
-        captureOriginalSnapshot(jobRecord, replacedGenericAnchor ? rawItem.title : undefined);
+        await captureOriginalSnapshot(
+          jobRecord,
+          replacedGenericAnchor ? rawItem.title : undefined,
+          candidate.recruitmentCycleId
+        );
         srcNew++;
         newJobs++;
 
@@ -1674,6 +1750,8 @@ export async function runDiscoveryPipeline(
               ? 'deadline_extension'
               : extraction.noticeKind === 'vacancy_revision'
               ? 'vacancy_revision'
+              : extraction.noticeKind === 'vacancy_annexure'
+              ? 'vacancy_annexure'
               : 'corrigendum') as AmendmentRecord['amendmentType'],
             parentAdvtNumber: extraction.advtNumber,
             ...(extraction.recruitmentCycleId ? { recruitmentCycleId: extraction.recruitmentCycleId } : {}),
@@ -1682,13 +1760,14 @@ export async function runDiscoveryPipeline(
             officialUrl: rawItem.officialUrl,
             officialPdfUrl: rawItem.officialPdfUrl,
             amendmentPublicationDate: rawItem.publicationDate,
+            ...(extraction.vacancyBreakdown ? { vacancyBreakdown: extraction.vacancyBreakdown } : {}),
             otherChangedFields: [],
             evidenceSnippet: resolvedTitle.slice(0, 220),
             confidence: 'low' as const,
             uncertainty: 'needs_review' as const,
             conflicts: [],
           };
-          saveAmendmentRecord({
+          await saveAmendmentRecord({
             ...baseAmend,
             amendmentId: `amd-${createHash('sha256').update(baseAmend.amendmentKey).digest('hex').slice(0, 12)}`,
             linkStatus:
@@ -1714,7 +1793,7 @@ export async function runDiscoveryPipeline(
           const existing = jobsById.get(reconciliation.matchedJobId);
           if (!existing) continue;
           srcCorr++;
-          captureOriginalSnapshot(existing);
+          await captureOriginalSnapshot(existing, undefined, extraction.recruitmentCycleId);
           const mergedNote = mergeVerificationNotes(
             existing.verificationNotes ?? '',
             reconciliation.updatedFields.verificationNotes ?? '',
@@ -1764,6 +1843,8 @@ export async function runDiscoveryPipeline(
               ? 'deadline_extension'
               : extraction.noticeKind === 'vacancy_revision'
               ? 'vacancy_revision'
+              : extraction.noticeKind === 'vacancy_annexure'
+              ? 'vacancy_annexure'
               : 'corrigendum') as AmendmentRecord['amendmentType'],
             parentAdvtNumber: existing.advtNumber || extraction.advtNumber,
             ...(extraction.recruitmentCycleId ? { recruitmentCycleId: extraction.recruitmentCycleId } : {}),
@@ -1772,6 +1853,7 @@ export async function runDiscoveryPipeline(
             officialUrl: rawItem.officialUrl,
             officialPdfUrl: rawItem.officialPdfUrl,
             amendmentPublicationDate: rawItem.publicationDate,
+            ...(extraction.vacancyBreakdown ? { vacancyBreakdown: extraction.vacancyBreakdown } : {}),
             otherChangedFields: [],
             evidenceSnippet: resolvedTitle.slice(0, 220),
             confidence: 'medium' as const,
@@ -1783,7 +1865,7 @@ export async function runDiscoveryPipeline(
             (reconciliation.action === 'corrigendum_cancellation' ||
               reconciliation.action === 'corrigendum_deadline_change' ||
               reconciliation.updatedFields.vacancies !== undefined);
-          saveAmendmentRecord({
+          await saveAmendmentRecord({
             ...baseAmend,
             amendmentId: `amd-${createHash('sha256').update(baseAmend.amendmentKey).digest('hex').slice(0, 12)}`,
             previousApplicationEndDate: baseAmend.previousApplicationEndDate ?? existing.applicationEndDate,
@@ -1906,7 +1988,7 @@ export async function runDiscoveryPipeline(
         startedAt: runStartedAt,
         completedAt: new Date().toISOString(),
         status: discovery.layoutDrift ? 'partial' : 'success',
-        noticesChecked: rawItems.length,
+        noticesChecked: srcChecked,
         newNoticesFound: srcNew,
         corrigendaDetected: srcCorr,
         duplicatesSkipped: srcDup,
@@ -1915,7 +1997,10 @@ export async function runDiscoveryPipeline(
         layoutDrift: discovery.layoutDrift || undefined,
         healthIssue: discovery.healthIssue ?? undefined,
         warnings: runWarnings.length > 0 ? runWarnings : undefined,
-        detailPagesFetched: discovery.detailPagesFetched,
+        detailPagesFetched: srcDetailPagesFetched,
+        ...(srcDeferredDetailUrls && srcDeferredDetailUrls.length > 0
+          ? { deferredDetailUrls: srcDeferredDetailUrls }
+          : {}),
       };
       await recordRun(run);
     } catch (err) {
@@ -1927,27 +2012,46 @@ export async function runDiscoveryPipeline(
         adapterId: resolvedAdapterId,
         startedAt: runStartedAt,
         completedAt: new Date().toISOString(),
-        status: 'failed',
-        noticesChecked: 0,
-        newNoticesFound: 0,
-        corrigendaDetected: 0,
-        duplicatesSkipped: 0,
+        status: srcNew + srcCorr > 0 ? 'partial' : 'failed',
+        noticesChecked: srcChecked,
+        newNoticesFound: srcNew,
+        corrigendaDetected: srcCorr,
+        duplicatesSkipped: srcDup,
+        verifiedCount: srcVerified,
+        pendingCount: srcPending,
+        detailPagesFetched: srcDetailPagesFetched,
+        ...(srcDeferredDetailUrls && srcDeferredDetailUrls.length > 0
+          ? { deferredDetailUrls: srcDeferredDetailUrls }
+          : {}),
         errorMessage: msg,
       };
       await recordRun(run);
     }
   }
 
-  // Sweep expired open jobs after discovery
+  // Sweep expired open jobs after discovery (isolate single-job write failures so matching & alerts still run)
   const allJobs = Array.from(jobsById.values());
   const sweep = sweepExpiredJobs(allJobs, now);
+  let sweepExpiredPersisted = 0;
   for (const expiredJob of sweep.updated) {
     if (!dryRun) {
-      await repository.upsertJob(expiredJob, '');
+      try {
+        await repository.upsertJob(expiredJob, '');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        bumpError(classifyScannerError(msg));
+        skippedSourceReasons.push({
+          sourceId: expiredJob.sourceId || 'sweep-expired',
+          reason: `Failed to persist expiry sweep for job ${expiredJob.id}: ${msg.slice(0, 140)}`,
+          classification: classifyScannerError(msg),
+        });
+        continue;
+      }
     }
     jobsById.set(expiredJob.id, expiredJob);
+    sweepExpiredPersisted++;
   }
-  events.push(...sweep.events);
+  events.push(...sweep.events.filter((ev) => jobsById.get(ev.jobId)?.verificationStatus === 'Expired'));
 
   // Generate traceable match records and deduplicated personalized daily alerts
   let alertsCreated = 0;
@@ -2030,7 +2134,7 @@ export async function runDiscoveryPipeline(
     updatedJobs,
     duplicatesSkipped,
     blockedSources,
-    expiredCount: sweep.updated.length,
+    expiredCount: sweepExpiredPersisted,
     events,
     matchRecords,
     alertsCreated,

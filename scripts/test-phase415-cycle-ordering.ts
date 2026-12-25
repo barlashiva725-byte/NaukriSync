@@ -769,7 +769,19 @@ async function run() {
       SBI_SOURCE
     );
     assert.equal(ext.isCorrigendum, false);
-    const decision = verifyCandidateEvidence(ext, SBI_SOURCE, FIXED_NOW);
+    const decision = verifyCandidateEvidence(
+      {
+        ...ext,
+        sourceId: 'src-sbi',
+        title: 'Notice regarding upcoming engagement corrigendum (if any)',
+        officialUrl: SBI_SOURCE.officialRecruitmentPage,
+        officialPdfUrl: 'https://sbi.bank.in/documents/77530/Notice_General.pdf',
+        contentHash: 'hash-test-19',
+        verificationStatus: 'Pending Verification',
+      },
+      SBI_SOURCE,
+      FIXED_NOW
+    );
     assert.equal(decision.verificationStatus, 'Pending Verification');
     assert.equal(decision.isPublished, false);
   });

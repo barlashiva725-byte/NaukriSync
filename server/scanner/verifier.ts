@@ -165,6 +165,19 @@ export function verifyCandidateEvidence(
     };
   }
 
+  if (candidate.noticeKind === 'vacancy_annexure') {
+    return {
+      verificationStatus: 'Pending Verification',
+      decisionStatus: 'Pending Verification',
+      isPublished: false,
+      reasons: [
+        'Vacancy annexure is supplementary evidence linked to its parent advertisement and cannot be published as a standalone recruitment job.',
+      ],
+      contradictions,
+      organizationConsistent: true,
+    };
+  }
+
   const endDate = job?.applicationEndDate ?? '';
   const startDate = job?.applicationStartDate ?? '';
   if (isValidIsoCalendarDate(endDate) && endDate < getTodayIST(now)) {
@@ -585,6 +598,7 @@ export function reconcileCandidateWithExisting(
     candidate.isCorrigendum ||
     candidate.noticeKind === 'deadline_extension' ||
     candidate.noticeKind === 'vacancy_revision' ||
+    candidate.noticeKind === 'vacancy_annexure' ||
     candidate.noticeKind === 'cancellation';
   if (isAmendmentCandidate) {
     const amendmentKey = candidate.amendmentDetails?.amendmentKey;
@@ -649,6 +663,51 @@ export function reconcileCandidateWithExisting(
           recruitmentStatus: 'Cancelled',
           isPublished: false,
           verificationNotes: `Cancelled via official notice: ${candidate.title} (${candidate.officialUrl})`,
+        },
+      };
+    }
+
+    // Handle supplementary vacancy annexure (associate with parent; NEVER double-add or overwrite on conflict)
+    if (candidate.noticeKind === 'vacancy_annexure') {
+      const breakdown = candidate.vacancyBreakdown ?? candidate.amendmentDetails?.vacancyBreakdown;
+      const annexureConflicts: string[] = [...(breakdown?.conflicts ?? [])];
+      if (
+        breakdown?.declaredTotal !== undefined &&
+        typeof existing.vacancies === 'number' &&
+        existing.vacancies > 0 &&
+        breakdown.declaredTotal !== existing.vacancies
+      ) {
+        annexureConflicts.push(
+          `Vacancy annexure declared total (${breakdown.declaredTotal}) conflicts with parent advertisement vacancies (${existing.vacancies}) without explicit revision wording; held pending review without overwriting.`
+        );
+      }
+      if (annexureConflicts.length > 0) {
+        return {
+          action: 'corrigendum_update',
+          matchedJobId: existing.id,
+          linkStatus: parentMatch.linkStatus,
+          conflicts: annexureConflicts,
+          reason: `Vacancy annexure conflict for ${existing.id}; existing vacancies (${existing.vacancies ?? 'unset'}) preserved: ${annexureConflicts.join(' ')}`,
+          updatedFields: {
+            verificationNotes: `Vacancy annexure conflict flagged for review (${candidate.title}): ${annexureConflicts.join(' ')} (${candidate.officialUrl})`,
+          },
+        };
+      }
+      const parts: string[] = [];
+      if (breakdown?.declaredTotal !== undefined) parts.push(`declaredTotal=${breakdown.declaredTotal}`);
+      if (breakdown?.categoryWise.length) parts.push(`categories=${breakdown.categoryWise.length}`);
+      if (breakdown?.stateWise.length) parts.push(`states=${breakdown.stateWise.length}`);
+      if (breakdown?.regionWise.length) parts.push(`regions=${breakdown.regionWise.length}`);
+      if (breakdown?.bankWise.length) parts.push(`banks=${breakdown.bankWise.length}`);
+      if (breakdown?.postWise.length) parts.push(`posts=${breakdown.postWise.length}`);
+      const detail = parts.length > 0 ? parts.join(', ') : 'supplementary breakdown';
+      return {
+        action: 'corrigendum_update',
+        matchedJobId: existing.id,
+        linkStatus: parentMatch.linkStatus,
+        reason: `Vacancy annexure associated with parent ${existing.id} (${detail}); existing total preserved without double-counting.`,
+        updatedFields: {
+          verificationNotes: `Supplementary vacancy annexure linked (${detail}): ${candidate.title} (${candidate.officialUrl})`,
         },
       };
     }

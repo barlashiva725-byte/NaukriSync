@@ -129,3 +129,45 @@ export {
   type SourceValidationResult,
 } from './sourceIntelligence';
 
+import {
+  KVS_OPERATIONAL_OVERRIDE,
+  PROMOTED_OPERATIONAL_SOURCES,
+  getPromotedOperationalSourceById,
+  type PromotedOperationalSourceRecord,
+} from './expandedSources';
+
+/**
+ * Returns the expanded operational scanner registry (original 36 with verified
+ * `src-kvs` migration override + promoted `cand-barc`, `cand-sci`, `cand-ongc`,
+ * and listing-only `cand-pnb` = 40 total).
+ * Keeps `getOfficialScanSources()` returning the exact frozen 36 sources.
+ */
+export function getExpandedOperationalScanSources(options?: {
+  onlyAutomatable?: boolean;
+  feedUrlOverrides?: Record<string, string>;
+}): ScanSourceRecord[] {
+  const base = getOfficialScanSources({ feedUrlOverrides: options?.feedUrlOverrides }).map((s) =>
+    s.sourceId === 'src-kvs' ? { ...KVS_OPERATIONAL_OVERRIDE.source } : s
+  );
+  const promoted: ScanSourceRecord[] = PROMOTED_OPERATIONAL_SOURCES.map((p) => ({
+    sourceId: p.sourceId,
+    organizationName: p.organizationName,
+    shortCode: p.shortCode,
+    officialWebsite: p.officialWebsite,
+    officialRecruitmentPage: p.officialRecruitmentPage,
+    collectionMethod: p.collectionMethod,
+    active: p.active,
+  }));
+  const combined = [...base, ...promoted];
+  if (options?.onlyAutomatable) {
+    return combined.filter((s) => s.active && s.collectionMethod !== 'Manual PDF Review');
+  }
+  return combined;
+}
+
+export {
+  KVS_OPERATIONAL_OVERRIDE,
+  PROMOTED_OPERATIONAL_SOURCES,
+  getPromotedOperationalSourceById,
+  type PromotedOperationalSourceRecord,
+};
