@@ -1073,6 +1073,66 @@ interface RobotsCheckResult {
   reason?: string;
 }
 
+type RobotsHealthStatus = 'blocked_403' | 'blocked_418' | 'server_error_5xx' | 'timeout_or_error';
+
+function classifyRobotsOutcomeFromReason(reason: string): {
+  robotsStatus?: RobotsHealthStatus;
+  httpStatus?: number | null;
+  isTransient: boolean;
+} {
+  const lower = reason.toLowerCase();
+  if (!lower.includes('robots')) {
+    return { isTransient: false };
+  }
+  const httpMatch = reason.match(/\bHTTP\s+(\d{3})\b/i);
+  if (httpMatch) {
+    const code = Number(httpMatch[1]);
+    if (code === 418) {
+      return { robotsStatus: 'blocked_418', httpStatus: 418, isTransient: false };
+    }
+    if (code === 401 || code === 403 || code === 451) {
+      return { robotsStatus: 'blocked_403', httpStatus: code, isTransient: false };
+    }
+    if (code >= 500 && code <= 599) {
+      return { robotsStatus: 'server_error_5xx', httpStatus: code, isTransient: true };
+    }
+    if (code === 408 || code === 429) {
+      return { robotsStatus: 'timeout_or_error', httpStatus: code, isTransient: true };
+    }
+  }
+  if (lower.includes('robots.txt unavailable')) {
+    return { robotsStatus: 'timeout_or_error', httpStatus: null, isTransient: true };
+  }
+  if (
+    lower.includes('blocked by robots.txt rule') ||
+    (lower.includes('robots.txt') &&
+      (lower.includes('disallow') || lower.includes('denied') || lower.includes('forbidden')))
+  ) {
+    return { robotsStatus: 'blocked_403', httpStatus: null, isTransient: false };
+  }
+  if (lower.includes('418')) {
+    return { robotsStatus: 'blocked_418', httpStatus: 418, isTransient: false };
+  }
+  if (lower.includes('403') || lower.includes('401') || lower.includes('451')) {
+    return { robotsStatus: 'blocked_403', httpStatus: null, isTransient: false };
+  }
+  return { robotsStatus: 'timeout_or_error', httpStatus: null, isTransient: true };
+}
+
+function classifyTransientRobotsError(
+  reason: string,
+  httpStatus?: number | null
+): ErrorClassification {
+  const lower = reason.toLowerCase();
+  if (lower.includes('timed out') || lower.includes('timeout') || httpStatus === 408) {
+    return 'timeout';
+  }
+  if (httpStatus != null && httpStatus >= 400) {
+    return 'http_error';
+  }
+  return 'other';
+}
+
 async function fetchRobotsForOrigin(
   targetUrl: string,
   fetchFn: typeof fetch,
@@ -1291,10 +1351,17 @@ export async function runDiscoveryPipeline(
         }
         const robotsResult = robotsCache.get(hostKey)!;
         if (robotsResult.state === 'unavailable') {
-          bumpError('robots_blocked');
+          const unavailableReason =
+            robotsResult.reason || `robots.txt unavailable for ${hostKey}; refusing to crawl.`;
+          const robotsClass = classifyRobotsOutcomeFromReason(unavailableReason);
+          bumpError(
+            robotsClass.isTransient
+              ? classifyTransientRobotsError(unavailableReason, robotsResult.httpStatus ?? robotsClass.httpStatus)
+              : 'robots_blocked'
+          );
           return {
             allowed: false,
-            reason: robotsResult.reason || `robots.txt unavailable for ${hostKey}; refusing to crawl.`,
+            reason: unavailableReason,
             crawlDelayMs: null,
           };
         }
@@ -1317,7 +1384,7 @@ export async function runDiscoveryPipeline(
             ? options.signal.reason
             : new Error('EXECUTION_CANCELLED: aborted before rate limit wait');
         }
-        await rateLimiter.waitForDomain(url, crawlDelayMs);
+        await rateLimiter.waitForDomain(url, crawlDelayMs, options.signal);
       }
       return { allowed: true, crawlDelayMs };
     };
@@ -1771,10 +1838,19 @@ export async function runDiscoveryPipeline(
       const discovery = await adapter.discover(source, adapterCtx);
 
       if (discovery.policySkippedReason) {
+        const lowerPolicy = discovery.policySkippedReason.toLowerCase();
+        const isDnsPolicyBlock = lowerPolicy.includes('blocked dns');
+        const isAllowlistBlock = lowerPolicy.includes('allowlist') || lowerPolicy.includes('not approved');
+        const robotsClass =
+          !isDnsPolicyBlock && !isAllowlistBlock
+            ? classifyRobotsOutcomeFromReason(discovery.policySkippedReason)
+            : { isTransient: false as const };
         skippedSourceReasons.push({
           sourceId: source.sourceId,
           reason: discovery.policySkippedReason,
-          classification: classifyScannerError(discovery.policySkippedReason),
+          classification: robotsClass.isTransient
+            ? classifyTransientRobotsError(discovery.policySkippedReason, robotsClass.httpStatus)
+            : classifyScannerError(discovery.policySkippedReason),
         });
         const run: ScanRunRecord = {
           runId,
@@ -1792,24 +1868,13 @@ export async function runDiscoveryPipeline(
           errorMessage: discovery.policySkippedReason,
         };
         await recordRun(run);
-        const lowerPolicy = discovery.policySkippedReason.toLowerCase();
-        const isDnsPolicyBlock = lowerPolicy.includes('blocked dns');
-        const isAllowlistBlock = lowerPolicy.includes('allowlist') || lowerPolicy.includes('not approved');
-        const isRobots5xx = /\bhttp\s+5\d{2}\b/i.test(discovery.policySkippedReason);
         await recordSourceHealth(source, {
           ...(isDnsPolicyBlock ? { dnsPolicyBlocked: true } : {}),
           ...(isAllowlistBlock && !isDnsPolicyBlock ? { allowlistBlocked: true } : {}),
-          ...(!isDnsPolicyBlock && !isAllowlistBlock
+          ...(!isDnsPolicyBlock && !isAllowlistBlock && robotsClass.robotsStatus
             ? {
-                robotsStatus: lowerPolicy.includes('403')
-                  ? 'blocked_403'
-                  : lowerPolicy.includes('418')
-                  ? 'blocked_418'
-                  : isRobots5xx
-                  ? 'server_error_5xx'
-                  : lowerPolicy.includes('robots')
-                  ? 'blocked_403'
-                  : undefined,
+                robotsStatus: robotsClass.robotsStatus,
+                ...(robotsClass.httpStatus != null ? { httpStatus: robotsClass.httpStatus } : {}),
               }
             : {}),
           reason: discovery.policySkippedReason,
@@ -1945,10 +2010,17 @@ export async function runDiscoveryPipeline(
                 }
                 const robotsResult = robotsCache.get(hostKey)!;
                 if (robotsResult.state === 'unavailable') {
-                  bumpError('robots_blocked');
+                  const unavailableReason =
+                    robotsResult.reason || `robots.txt unavailable for PDF host ${hostKey}.`;
+                  const robotsClass = classifyRobotsOutcomeFromReason(unavailableReason);
+                  bumpError(
+                    robotsClass.isTransient
+                      ? classifyTransientRobotsError(unavailableReason, robotsResult.httpStatus ?? robotsClass.httpStatus)
+                      : 'robots_blocked'
+                  );
                   return {
                     allowed: false,
-                    reason: robotsResult.reason || `robots.txt unavailable for PDF host ${hostKey}.`,
+                    reason: unavailableReason,
                   };
                 }
                 if (robotsResult.state === 'rules' && robotsResult.rules) {
@@ -1963,7 +2035,12 @@ export async function runDiscoveryPipeline(
                   }
                 }
               }
-              await rateLimiter.waitForDomain(pdfHopUrl, crawlDelayMs);
+              if (options.signal?.aborted) {
+                throw options.signal.reason instanceof Error
+                  ? options.signal.reason
+                  : new Error('EXECUTION_CANCELLED: aborted before PDF rate limit wait');
+              }
+              await rateLimiter.waitForDomain(pdfHopUrl, crawlDelayMs, options.signal);
               return { allowed: true };
             },
           });
@@ -2804,14 +2881,18 @@ export async function runDiscoveryPipeline(
           lower.includes('blocked unsafe redirect') ||
           lower.includes('blocked redirect to non-official') ||
           lower.includes('rejected by exact per-source');
+        const robotsClass =
+          !isDnsPolicyBlocked && !isAllowlistBlocked
+            ? classifyRobotsOutcomeFromReason(msg)
+            : { isTransient: false as const };
         await recordSourceHealth(source, {
-          httpStatus: httpMatch ? Number(httpMatch[1]) : null,
+          httpStatus: httpMatch ? Number(httpMatch[1]) : robotsClass.httpStatus ?? null,
           timeoutError: lower.includes('timed out') || lower.includes('timeout'),
           dnsPolicyBlocked: isDnsPolicyBlocked,
           allowlistBlocked: isAllowlistBlocked && !isDnsPolicyBlocked,
           dnsError: !isDnsPolicyBlocked && (lower.includes('enotfound') || lower.includes('eai_again')),
-          tlsError: lower.includes('tls') || lower.includes('cert'),
-          robotsStatus: lower.includes('robots') ? 'blocked_403' : undefined,
+          tlsError: !robotsClass.isTransient && (lower.includes('tls') || lower.includes('cert')),
+          robotsStatus: robotsClass.robotsStatus,
           captchaOrAuthDetected: lower.includes('captcha') || lower.includes('auth'),
           reason: safeMsg,
         });
@@ -2856,11 +2937,31 @@ export async function runDiscoveryPipeline(
     const allJobs = Array.from(jobsById.values());
     const sweep = sweepExpiredJobs(allJobs, now);
     for (const expiredJob of sweep.updated) {
+      if (options.signal?.aborted) {
+        cancelled = true;
+        lastErrorSummary = redactSensitiveText(
+          options.signal.reason instanceof Error
+            ? options.signal.reason.message
+            : 'Execution cancelled during expiry sweep.',
+          240
+        );
+        break;
+      }
       if (!dryRun) {
         try {
+          await assertActiveExecution();
           await repository.upsertJob(expiredJob, '');
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'unknown error';
+          const isCancelErr =
+            Boolean(options.signal?.aborted) ||
+            msg.includes('EXECUTION_CANCELLED') ||
+            msg.includes('EXECUTION_TIMEOUT');
+          if (isCancelErr) {
+            cancelled = true;
+            lastErrorSummary = redactSensitiveText(msg, 240);
+            break;
+          }
           bumpError(classifyScannerError(msg));
           skippedSourceReasons.push({
             sourceId: expiredJob.sourceId || 'sweep-expired',
@@ -2873,41 +2974,43 @@ export async function runDiscoveryPipeline(
       jobsById.set(expiredJob.id, expiredJob);
       sweepExpiredPersisted++;
     }
-    events.push(...sweep.events.filter((ev) => jobsById.get(ev.jobId)?.verificationStatus === 'Expired'));
+    if (!cancelled) {
+      events.push(...sweep.events.filter((ev) => jobsById.get(ev.jobId)?.verificationStatus === 'Expired'));
 
-    // Generate traceable match records and deduplicated personalized daily alerts
-    const saveWithCreated =
-      'saveUserAlertsWithCreated' in repository &&
-      typeof (repository as { saveUserAlertsWithCreated?: unknown }).saveUserAlertsWithCreated === 'function'
-        ? (
-            repository as {
-              saveUserAlertsWithCreated: (
-                alerts: DailyUserAlert[]
-              ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
-            }
-          ).saveUserAlertsWithCreated.bind(repository)
-        : null;
+      // Generate traceable match records and deduplicated personalized daily alerts
+      const saveWithCreated =
+        'saveUserAlertsWithCreated' in repository &&
+        typeof (repository as { saveUserAlertsWithCreated?: unknown }).saveUserAlertsWithCreated === 'function'
+          ? (
+              repository as {
+                saveUserAlertsWithCreated: (
+                  alerts: DailyUserAlert[]
+                ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
+              }
+            ).saveUserAlertsWithCreated.bind(repository)
+          : null;
 
-    if (repository.listRegisteredUsers) {
-      const users = await repository.listRegisteredUsers();
-      const currentJobs = Array.from(jobsById.values());
-      matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
-      const generated = generateDailyUserAlerts(users, currentJobs, events, now);
-      alertStats = generated.stats;
+      if (repository.listRegisteredUsers) {
+        const users = await repository.listRegisteredUsers();
+        const currentJobs = Array.from(jobsById.values());
+        matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
+        const generated = generateDailyUserAlerts(users, currentJobs, events, now);
+        alertStats = generated.stats;
 
-      if (dryRun) {
-        alertsCreated = 0;
-        createdAlerts = generated.alerts;
-      } else if (saveWithCreated) {
-        const persisted = await saveWithCreated(generated.alerts);
-        alertsCreated = persisted.savedCount;
-        createdAlerts = persisted.createdAlerts;
-      } else if (repository.saveUserAlerts) {
-        alertsCreated = await repository.saveUserAlerts(generated.alerts);
-      }
+        if (dryRun) {
+          alertsCreated = 0;
+          createdAlerts = generated.alerts;
+        } else if (saveWithCreated) {
+          const persisted = await saveWithCreated(generated.alerts);
+          alertsCreated = persisted.savedCount;
+          createdAlerts = persisted.createdAlerts;
+        } else if (repository.saveUserAlerts) {
+          alertsCreated = await repository.saveUserAlerts(generated.alerts);
+        }
 
-      if (options.fcmDispatcher && createdAlerts.length > 0) {
-        fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+        if (options.fcmDispatcher && createdAlerts.length > 0) {
+          fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+        }
       }
     }
   }
@@ -2962,6 +3065,7 @@ export async function runDiscoveryPipeline(
         ...(options.lockOwnerId ? { lockOwnerId: options.lockOwnerId } : {}),
         ...(options.fencingToken !== undefined ? { fencingToken: options.fencingToken } : {}),
         ...(healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
+        ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
         schedulerActive: false,
         autoPublishAllowed: false,
       });

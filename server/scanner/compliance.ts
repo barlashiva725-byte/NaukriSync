@@ -14,6 +14,7 @@ import {
   ALLOWLISTED_OFFICIAL_HOSTNAMES,
   SCANNER_CONFIG,
 } from './scannerConfig';
+import { sleepAbortable } from './retryPolicy';
 
 function normalizeHostname(hostname: string): string {
   return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
@@ -240,15 +241,23 @@ export class DomainRateLimiter {
 
   constructor(
     private readonly defaultMinDelayMs: number = SCANNER_CONFIG.http.minDelayBetweenSameDomainMs,
-    private readonly sleepFn: (ms: number) => Promise<void> = (ms) =>
-      new Promise((resolve) => setTimeout(resolve, ms))
+    private readonly sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>
   ) {}
 
   get waitCount(): number {
     return this._waitCount;
   }
 
-  async waitForDomain(url: string, overrideDelayMs?: number | null): Promise<boolean> {
+  async waitForDomain(
+    url: string,
+    overrideDelayMs?: number | null,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('EXECUTION_CANCELLED: aborted before rate limit wait');
+    }
     let host = '';
     try {
       host = new URL(url).hostname.toLowerCase();
@@ -262,7 +271,44 @@ export class DomainRateLimiter {
     if (last > 0 && elapsed < minDelay) {
       this._waitCount++;
       waited = true;
-      await this.sleepFn(minDelay - elapsed);
+      const waitMs = minDelay - elapsed;
+      if (this.sleepFn) {
+        if (this.sleepFn.length >= 2) {
+          await this.sleepFn(waitMs, signal);
+        } else {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              reject(
+                signal?.reason instanceof Error
+                  ? signal.reason
+                  : new Error('EXECUTION_CANCELLED: aborted during rate limit wait')
+              );
+            };
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener('abort', onAbort, { once: true });
+            this.sleepFn!(waitMs).then(
+              () => {
+                signal?.removeEventListener('abort', onAbort);
+                resolve();
+              },
+              (err) => {
+                signal?.removeEventListener('abort', onAbort);
+                reject(err);
+              }
+            );
+          });
+        }
+      } else {
+        await sleepAbortable(waitMs, signal);
+      }
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error('EXECUTION_CANCELLED: aborted during rate limit wait');
+      }
     }
     this.lastRequestByHost.set(host, Date.now());
     return waited;

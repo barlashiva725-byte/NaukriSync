@@ -21,6 +21,7 @@ import {
   type ScanSourceRecord,
 } from './scannerConfig';
 import { getOfficialScanSources } from './sourceRegistry';
+import { classifyScannerError } from './networkGuard';
 import { redactSensitiveText } from './retryPolicy';
 import { runDiscoveryPipeline, type PipelineSummary } from './scannerService';
 
@@ -525,11 +526,12 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
           }
         },
       });
-      pipelinePromise.finally(() => {
-        pipelineSettled = true;
-      });
-      // Prevent Node unhandledRejection if timeout wins Promise.race before pipeline settles
-      pipelinePromise.catch(() => {});
+      pipelinePromise
+        .finally(() => {
+          pipelineSettled = true;
+        })
+        // Prevent Node unhandledRejection from the derived finally() promise when pipeline rejects
+        .catch(() => {});
 
       let onAbortReject: (() => void) | undefined;
       const abortPromise = new Promise<never>((_, reject) => {
@@ -592,6 +594,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
           status: 'cancelled',
           cancelled: true,
           lockLost: true,
+          ...(summary.summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
           error: lostMsg,
         });
         return;
@@ -705,6 +708,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
 
       const completedAtIso = new Date().toISOString();
       const durationMs = Math.max(0, Date.now() - invocationStartMs);
+      let summaryPersistenceFailed = Boolean(latestProgress.summaryPersistenceFailed);
       if (!pipelinePersistedSummary && config.repository.saveExecutionSummary) {
         try {
           await config.repository.saveExecutionSummary({
@@ -739,12 +743,28 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
             ...(lockLost ? { lockLost: true } : {}),
             ...(lockReleaseDeferred ? { lockReleaseDeferred: true } : {}),
             ...(latestProgress.healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
-            ...(latestProgress.summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
+            ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
             schedulerActive: false,
             autoPublishAllowed: false,
           });
-        } catch {
-          // Do not mask primary error response if summary persistence fails
+        } catch (summaryErr) {
+          summaryPersistenceFailed = true;
+          const summaryErrMsg =
+            summaryErr instanceof Error ? summaryErr.message : 'execution summary persist failed';
+          const sanitizedSummaryErr = redactSensitiveText(
+            summaryErrMsg.replace(/https?:\/\/\S+/gi, '[url]'),
+            160
+          );
+          logger({
+            severity: 'ERROR',
+            event: 'discovery_summary_persist_failed',
+            timestamp: completedAtIso,
+            executionId,
+            fencingToken,
+            lockLost,
+            errorClass: classifyScannerError(summaryErrMsg),
+            summaryError: sanitizedSummaryErr,
+          });
         }
       }
 
@@ -763,6 +783,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         fencingToken,
         lockLost,
         lockReleaseDeferred,
+        ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
         errorClass: lockLost ? 'lock_lost' : isTimeout ? 'timeout' : isTimeoutOrCancel ? 'cancelled' : 'internal_error',
       });
       res.status(lockLost ? 409 : isTimeoutOrCancel ? 504 : 500).json({
@@ -770,6 +791,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         executionId,
         ...(lockLost ? { lockLost: true } : {}),
         ...(lockReleaseDeferred ? { lockReleaseDeferred: true } : {}),
+        ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
         error: lockLost
           ? 'Discovery run lost distributed lock ownership.'
           : isTimeout
