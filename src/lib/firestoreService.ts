@@ -951,7 +951,7 @@ function parseJobRecord(id: string, raw: Record<string, unknown>): JobNotificati
  */
 export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
   try {
-    const snap = await getDoc(doc(db, 'admins', uid));
+    const snap = await retryOnTransientOffline(() => getDoc(doc(db, 'admins', uid)));
     if (!snap.exists()) return false;
     return snap.data()?.active === true;
   } catch {
@@ -960,25 +960,37 @@ export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
 }
 
 /**
- * Reads published official notifications from Firestore `/jobs`.
- * Safely returns an empty array if the collection is empty or unavailable.
+ * Reads published, genuinely verified official notifications from Firestore `/jobs`.
+ * Propagates Firestore errors (offline/permission) so callers can distinguish connection
+ * failures from a genuine empty result.
+ *
+ * Uses the single-field `where('isPublished', '==', true)` query to match Firestore Security
+ * Rules without requiring a composite index, then filters strictly to
+ * `isPublished === true && verificationStatus === 'Verified Official Notification'`.
  */
 export async function fetchPublishedJobs(): Promise<JobNotification[]> {
+  const path = 'jobs';
   try {
     const q = query(
       collection(db, 'jobs'),
       where('isPublished', '==', true),
       limit(100)
     );
-    const snap = await getDocs(q);
+    const snap = await retryOnTransientOffline(() => getDocs(q));
     const list: JobNotification[] = [];
     snap.forEach((docSnap) => {
       const parsed = parseJobRecord(docSnap.id, docSnap.data());
-      if (parsed) list.push(parsed);
+      if (
+        parsed &&
+        parsed.isPublished === true &&
+        parsed.verificationStatus === 'Verified Official Notification'
+      ) {
+        list.push(parsed);
+      }
     });
     return list;
-  } catch {
-    return [];
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
   }
 }
 
@@ -990,7 +1002,7 @@ export async function fetchAllJobsForAdmin(): Promise<JobNotification[]> {
   const path = 'jobs';
   try {
     const q = query(collection(db, 'jobs'), limit(200));
-    const snap = await getDocs(q);
+    const snap = await retryOnTransientOffline(() => getDocs(q));
     const list: JobNotification[] = [];
     snap.forEach((docSnap) => {
       const parsed = parseJobRecord(docSnap.id, docSnap.data());

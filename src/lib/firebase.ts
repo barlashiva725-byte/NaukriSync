@@ -10,13 +10,19 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 // Pass explicit firestoreDatabaseId provisioned by AI Studio.
-// Use auto-detected long polling so healthy connections use fast WebChannel
-// streaming while restrictive proxies still fall back cleanly without hanging.
+// Force HTTP long polling in browser environments (this app uses one-time reads/writes,
+// no onSnapshot listeners) so restrictive proxies, VPNs, extensions, or preview iframes
+// do not stall WebChannel streaming for 10s and trip client-is-offline errors.
+const isBrowser = typeof window !== 'undefined';
 export const db = initializeFirestore(
   app,
   {
-    experimentalAutoDetectLongPolling: true,
-    experimentalLongPollingOptions: { timeoutSeconds: 25 },
+    ...(isBrowser
+      ? {
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 15 },
+        }
+      : {}),
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -76,20 +82,55 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function testConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error(
-        'Could not reach Cloud Firestore (client is offline). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.'
-      );
-      return false;
+let inFlightConnectionTest: Promise<boolean> | null = null;
+
+function isOfflineConnectionError(error: unknown): boolean {
+  const message =
+    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code: unknown }).code).toLowerCase()
+      : '';
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    message.includes('client is offline') ||
+    message.includes("backend didn't respond") ||
+    message.includes('timeout')
+  );
+}
+
+export function testConnection(): Promise<boolean> {
+  if (inFlightConnectionTest) return inFlightConnectionTest;
+
+  const attempt = async (): Promise<boolean> => {
+    const delaysMs = [1500];
+    for (let i = 0; i <= delaysMs.length; i++) {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return true;
+      } catch (error) {
+        if (!isOfflineConnectionError(error)) {
+          // Permission denied on nonexistent test/connection doc is expected and confirms server reachability
+          return true;
+        }
+        if (i < delaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, delaysMs[i]));
+          continue;
+        }
+        console.warn(
+          'Could not reach Cloud Firestore (client is offline). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.'
+        );
+        return false;
+      }
     }
-    // Permission denied on nonexistent test/connection doc is expected and confirms server reachability
-    return true;
-  }
+    return false;
+  };
+
+  inFlightConnectionTest = attempt().finally(() => {
+    inFlightConnectionTest = null;
+  });
+  return inFlightConnectionTest;
 }
 
 export function getFirebaseAuthMessage(code?: string): string {

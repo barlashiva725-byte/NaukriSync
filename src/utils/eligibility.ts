@@ -805,11 +805,16 @@ export function buildComputedNotifications(
   for (const job of jobs) {
     const res = resultsMap[job.id];
     const tracked = trackedMap[job.id];
-    if (!res || res.isClosed || job.verificationStatus === 'Expired' || job.verificationStatus === 'Cancelled') {
+    if (
+      !res ||
+      res.isClosed ||
+      job.isPublished === false ||
+      job.verificationStatus !== 'Verified Official Notification' ||
+      job.recruitmentStatus === 'Closed' ||
+      job.recruitmentStatus === 'Cancelled'
+    ) {
       continue;
     }
-
-    const isDemo = job.verificationStatus === 'Sample / Demo Data';
 
     if (res.isClosingSoon && res.status !== 'not_eligible') {
       const appliedAlready =
@@ -822,19 +827,17 @@ export function buildComputedNotifications(
         alerts.push({
           id,
           title: `${job.shortOrg} closes in ${res.daysLeft} day${res.daysLeft === 1 ? '' : 's'} (IST)`,
-          message: `${job.title} accepts applications until ${formatIndianDate(job.applicationEndDate)}.${
-            isDemo ? ' [Sample / Demo Data — confirm on official portal]' : ''
-          }`,
+          message: `${job.title} accepts applications until ${formatIndianDate(job.applicationEndDate)}.`,
           category: 'deadline',
           date: job.applicationEndDate,
           jobId: job.id,
           priority: res.daysLeft <= 7 ? 'high' : 'medium',
-          isDemo,
+          isDemo: false,
         });
       }
     }
 
-    if (res.status === 'eligible' && job.verificationStatus === 'Verified Official Notification') {
+    if (res.status === 'eligible') {
       const id = `match-${job.id}`;
       if (!seenIds.has(id)) {
         seenIds.add(id);

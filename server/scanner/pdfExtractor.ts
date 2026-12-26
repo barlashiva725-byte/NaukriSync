@@ -31,6 +31,7 @@ export type PdfFailureKind =
   | 'redirect_loop'
   | 'inaccessible'
   | 'timeout'
+  | 'cancelled'
   | 'too_large'
   | 'empty_body'
   | 'not_pdf'
@@ -54,6 +55,7 @@ export type PdfQuality =
   | 'not_pdf'
   | 'inaccessible'
   | 'timeout'
+  | 'cancelled'
   | 'redirect_loop'
   | 'blocked_domain';
 
@@ -681,8 +683,27 @@ export async function extractTextFromPdfBytes(
     maxPages?: number;
     maxTextChars?: number;
     priorityPageNumbers?: readonly number[];
+    signal?: AbortSignal;
   }
 ): Promise<PdfExtractionResult> {
+  if (options?.signal?.aborted) {
+    return {
+      status: 'failed',
+      failureKind: 'cancelled',
+      pdfQuality: 'cancelled',
+      text: '',
+      totalPages: 0,
+      pagesExtracted: 0,
+      extractedPageNumbers: [],
+      isComplete: false,
+      truncated: false,
+      needsOcrOrManualReview: false,
+      reason:
+        options.signal.reason instanceof Error
+          ? options.signal.reason.message
+          : 'EXECUTION_CANCELLED: aborted before PDF extraction.',
+    };
+  }
   const maxBytes = options?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
   if (bytes.byteLength === 0) {
     return {
@@ -867,6 +888,24 @@ export async function extractTextFromPdfBytes(
 
     const targetPages = plan.pageNumbers;
     const pagesExtracted = targetPages.length;
+    if (options?.signal?.aborted) {
+      return {
+        status: 'failed',
+        failureKind: 'cancelled',
+        pdfQuality: 'cancelled',
+        text: '',
+        totalPages,
+        pagesExtracted: 0,
+        extractedPageNumbers: [],
+        isComplete: false,
+        truncated: false,
+        needsOcrOrManualReview: false,
+        reason:
+          options.signal.reason instanceof Error
+            ? options.signal.reason.message
+            : 'EXECUTION_CANCELLED: aborted during PDF extraction.',
+      };
+    }
     await fetchPageTexts(targetPages);
 
     // Map each extracted page strictly to its real 1-based PDF page number
@@ -993,6 +1032,8 @@ export interface PdfFetchOptions {
   maxTextChars?: number;
   priorityPageNumbers?: readonly number[];
   timeoutMs?: number;
+  /** Optional parent cancellation signal (timeout, SIGTERM, lost lock). */
+  signal?: AbortSignal;
   /** Optional strict per-source exact hostname allowlist. */
   allowedHostnames?: ReadonlySet<string>;
   /** Optional per-request compliance hook (robots.txt + per-host rate limiting) run on initial URL and every redirect hop. */
@@ -1009,6 +1050,21 @@ export async function fetchAndExtractOfficialPdf(
   fetchFn?: typeof fetch,
   options?: PdfFetchOptions
 ): Promise<PdfExtractionResult> {
+  if (options?.signal?.aborted) {
+    return {
+      status: 'failed',
+      failureKind: 'cancelled',
+      pdfQuality: 'cancelled',
+      text: '',
+      totalPages: 0,
+      pagesExtracted: 0,
+      needsOcrOrManualReview: false,
+      reason:
+        options.signal.reason instanceof Error
+          ? options.signal.reason.message
+          : 'EXECUTION_CANCELLED: aborted before PDF fetch.',
+    };
+  }
   const allowedHosts = options?.allowedHostnames;
   if (!isAllowedOfficialUrl(pdfUrl, allowedHosts)) {
     return {
@@ -1037,7 +1093,15 @@ export async function fetchAndExtractOfficialPdf(
     : SCANNER_CONFIG.http.userAgent;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onParentAbort = () => {
+    controller.abort(
+      options?.signal?.reason instanceof Error
+        ? options.signal.reason
+        : new Error('EXECUTION_CANCELLED: parent signal aborted during PDF fetch.')
+    );
+  };
+  options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error(`PDF request timed out after ${timeoutMs}ms`)), timeoutMs);
 
   try {
     let currentUrl = pdfUrl;
@@ -1045,6 +1109,21 @@ export async function fetchAndExtractOfficialPdf(
     let redirectedTooMany = false;
 
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (options?.signal?.aborted) {
+        return {
+          status: 'failed',
+          failureKind: 'cancelled',
+          pdfQuality: 'cancelled',
+          text: '',
+          totalPages: 0,
+          pagesExtracted: 0,
+          needsOcrOrManualReview: false,
+          reason:
+            options.signal.reason instanceof Error
+              ? options.signal.reason.message
+              : 'EXECUTION_CANCELLED: aborted during PDF redirect loop.',
+        };
+      }
       if (!isAllowedOfficialUrl(currentUrl, allowedHosts)) {
         return {
           status: 'blocked_domain',
@@ -1058,6 +1137,21 @@ export async function fetchAndExtractOfficialPdf(
       }
       if (options?.beforeRequest) {
         const prep = await options.beforeRequest(currentUrl);
+        if (options?.signal?.aborted) {
+          return {
+            status: 'failed',
+            failureKind: 'cancelled',
+            pdfQuality: 'cancelled',
+            text: '',
+            totalPages: 0,
+            pagesExtracted: 0,
+            needsOcrOrManualReview: false,
+            reason:
+              options.signal.reason instanceof Error
+                ? options.signal.reason.message
+                : 'EXECUTION_CANCELLED: aborted before PDF request.',
+          };
+        }
         if (!prep.allowed) {
           return {
             status: 'blocked_domain',
@@ -1156,7 +1250,7 @@ export async function fetchAndExtractOfficialPdf(
       }
     }
 
-    const bytes = await readResponseBytesCapped(response, maxBytes);
+    const bytes = await readResponseBytesCapped(response, maxBytes, controller.signal);
     if (!bytes) {
       return {
         status: 'too_large',
@@ -1178,9 +1272,32 @@ export async function fetchAndExtractOfficialPdf(
       maxPages: options?.maxPages,
       maxTextChars: options?.maxTextChars,
       priorityPageNumbers: options?.priorityPageNumbers,
+      signal: options?.signal,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'PDF download failed.';
+    const isCancelled =
+      Boolean(options?.signal?.aborted) ||
+      message.includes('EXECUTION_CANCELLED') ||
+      message.includes('EXECUTION_TIMEOUT');
+    if (isCancelled) {
+      return {
+        status: 'failed',
+        failureKind: 'cancelled',
+        pdfQuality: 'cancelled',
+        text: '',
+        totalPages: 0,
+        pagesExtracted: 0,
+        extractedPageNumbers: [],
+        isComplete: false,
+        truncated: false,
+        needsOcrOrManualReview: false,
+        reason:
+          options?.signal?.reason instanceof Error
+            ? options.signal.reason.message
+            : message,
+      };
+    }
     const isBlocked =
       message.startsWith('Blocked DNS') ||
       message.startsWith('Blocked non-official') ||
@@ -1223,15 +1340,27 @@ export async function fetchAndExtractOfficialPdf(
     };
   } finally {
     clearTimeout(timer);
+    options?.signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
 async function readResponseBytesCapped(
   response: Response,
-  maxBytes: number
+  maxBytes: number,
+  signal?: AbortSignal
 ): Promise<Uint8Array | null> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error('EXECUTION_CANCELLED: aborted before reading PDF body');
+  }
   if (!response.body || typeof response.body.getReader !== 'function') {
     const arrayBuf = await response.arrayBuffer();
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('EXECUTION_CANCELLED: aborted while reading PDF body');
+    }
     if (arrayBuf.byteLength > maxBytes) return null;
     return new Uint8Array(arrayBuf);
   }
@@ -1241,6 +1370,12 @@ async function readResponseBytesCapped(
   let total = 0;
   try {
     while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error('EXECUTION_CANCELLED: aborted while streaming PDF body');
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;

@@ -22,7 +22,10 @@ import type {
 } from '../types';
 import { computeExactAge, formatIndianDate, getTodayIST } from '../utils/eligibility';
 import { computeProfileCompletion } from '../utils/validation';
-import { isVerifiedActiveJob } from '../utils/jobValidation';
+import {
+  computeVerifiedDashboardStats,
+  filterVerifiedOpenJobs,
+} from '../utils/jobValidation';
 import {
   Button,
   EmptyState,
@@ -41,7 +44,7 @@ type MatchFilter =
   | 'applied'
   | 'not_eligible';
 
-type VerificationFilter = 'active_all' | 'verified' | 'pending' | 'sample' | 'closed';
+type VerificationFilter = 'verified';
 
 type DeadlineFilter = 'all' | '7d' | '14d' | '30d';
 
@@ -54,6 +57,8 @@ interface DashboardViewProps {
   jobs: JobNotification[];
   resultsMap: Record<string, EligibilityResult>;
   trackedMap: Record<string, JobTrackingRecord>;
+  jobsLoadError?: string | null;
+  onRetrySync?: () => void;
   onSelectJob: (jobId: string) => void;
   onToggleSave: (jobId: string) => void;
   onNavigate: (route: ActiveRoute) => void;
@@ -81,12 +86,14 @@ export function DashboardView({
   jobs,
   resultsMap,
   trackedMap,
+  jobsLoadError = null,
+  onRetrySync,
   onSelectJob,
   onToggleSave,
   onNavigate,
 }: DashboardViewProps) {
   const [filter, setFilter] = useState<MatchFilter>('all');
-  const [verificationFilter, setVerificationFilter] = useState<VerificationFilter>('active_all');
+  const [verificationFilter, setVerificationFilter] = useState<VerificationFilter>('verified');
   const [category, setCategory] = useState<RecruitmentCategory | 'All'>('All');
   const [educationFilter, setEducationFilter] = useState<Exclude<EducationLevel, ''> | 'All'>('All');
   const [stateFilter, setStateFilter] = useState<string>('All');
@@ -103,82 +110,32 @@ export function DashboardView({
     return computeExactAge(profile.dateOfBirth, getTodayIST()).years;
   }, [profile.dateOfBirth]);
 
+  // Strictly guard all normal user dashboard views to published, verified, active notices only
+  const openJobs = useMemo(() => filterVerifiedOpenJobs(jobs), [jobs]);
+
   const availableStates = useMemo(() => {
     const set = new Set<string>();
-    for (const j of jobs) {
+    for (const j of openJobs) {
       if (j.state) set.add(j.state);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [jobs]);
+  }, [openJobs]);
 
   const availableOrgs = useMemo(() => {
     const set = new Set<string>();
-    for (const j of jobs) {
+    for (const j of openJobs) {
       if (j.shortOrg) set.add(j.shortOrg);
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [jobs]);
+  }, [openJobs]);
 
-  const stats = useMemo(() => {
-    let eligibleVerifiedOpen = 0;
-    let eligibleSampleOpen = 0;
-    let manualReviewOpen = 0;
-    let closingSoon = 0;
-    let saved = 0;
-    let applied = 0;
-    let verifiedCount = 0;
-    let sampleCount = 0;
-    let closedCount = 0;
-
-    for (const job of jobs) {
-      const res = resultsMap[job.id];
-      const rec = trackedMap[job.id];
-      const isActive =
-        Boolean(res) &&
-        !res.isClosed &&
-        job.verificationStatus !== 'Expired' &&
-        job.verificationStatus !== 'Cancelled';
-
-      if (rec && rec.stage !== 'none') saved++;
-      if (
-        rec &&
-        (rec.stage === 'applied' || rec.stage === 'admit_card' || rec.stage === 'result')
-      ) {
-        applied++;
-      }
-
-      if (!isActive) {
-        closedCount++;
-        continue;
-      }
-
-      if (job.verificationStatus === 'Verified Official Notification') {
-        verifiedCount++;
-        if (res.status === 'eligible') eligibleVerifiedOpen++;
-      } else if (job.verificationStatus === 'Sample / Demo Data') {
-        sampleCount++;
-        if (res.status === 'eligible') eligibleSampleOpen++;
-      }
-
-      if (res.status === 'manual_verification') manualReviewOpen++;
-      if (res.status !== 'not_eligible' && res.isClosingSoon) closingSoon++;
-    }
-
-    return {
-      eligibleVerifiedOpen,
-      eligibleSampleOpen,
-      manualReviewOpen,
-      closingSoon,
-      saved,
-      applied,
-      verifiedCount,
-      sampleCount,
-      closedCount,
-    };
-  }, [jobs, resultsMap, trackedMap]);
+  const stats = useMemo(
+    () => computeVerifiedDashboardStats(openJobs, resultsMap, trackedMap),
+    [openJobs, resultsMap, trackedMap]
+  );
 
   const urgentJobs = useMemo(() => {
-    return jobs
+    return openJobs
       .filter((job) => {
         const res = resultsMap[job.id];
         const rec = trackedMap[job.id];
@@ -195,58 +152,20 @@ export function DashboardView({
       })
       .sort((a, b) => (resultsMap[a.id]?.daysLeft ?? 999) - (resultsMap[b.id]?.daysLeft ?? 999))
       .slice(0, 3);
-  }, [jobs, resultsMap, trackedMap]);
+  }, [openJobs, resultsMap, trackedMap]);
 
   const verifiedHighlights = useMemo(() => {
-    return jobs
-      .filter((job) => isVerifiedActiveJob(job))
+    return [...openJobs]
       .sort((a, b) => (b.publicationDate || '').localeCompare(a.publicationDate || ''))
       .slice(0, 3);
-  }, [jobs]);
-
-  const recentlyPublished = useMemo(() => {
-    return jobs
-      .filter((job) => {
-        const res = resultsMap[job.id];
-        return (
-          res &&
-          !res.isClosed &&
-          job.verificationStatus !== 'Expired' &&
-          job.verificationStatus !== 'Cancelled' &&
-          Boolean(job.publicationDate)
-        );
-      })
-      .sort((a, b) => (b.publicationDate || '').localeCompare(a.publicationDate || ''))
-      .slice(0, 3);
-  }, [jobs, resultsMap]);
+  }, [openJobs]);
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = jobs.filter((job) => {
+    const list = openJobs.filter((job) => {
       const res = resultsMap[job.id];
       const rec = trackedMap[job.id];
-      if (!res) return false;
-
-      if (verificationFilter === 'active_all' && res.isClosed) return false;
-      if (
-        verificationFilter === 'verified' &&
-        job.verificationStatus !== 'Verified Official Notification'
-      ) {
-        return false;
-      }
-      if (
-        verificationFilter === 'pending' &&
-        job.verificationStatus !== 'Pending Verification'
-      ) {
-        return false;
-      }
-      if (
-        verificationFilter === 'sample' &&
-        job.verificationStatus !== 'Sample / Demo Data'
-      ) {
-        return false;
-      }
-      if (verificationFilter === 'closed' && !res.isClosed) return false;
+      if (!res || res.isClosed) return false;
 
       if (category !== 'All' && job.recruitmentCategory !== category) return false;
       if (educationFilter !== 'All' && job.minEducation !== educationFilter) return false;
@@ -254,7 +173,7 @@ export function DashboardView({
       if (orgFilter !== 'All' && job.shortOrg !== orgFilter) return false;
       if (deadlineFilter !== 'all') {
         const maxDays = deadlineFilter === '7d' ? 7 : deadlineFilter === '14d' ? 14 : 30;
-        if (res.isClosed || res.daysLeft > maxDays) return false;
+        if (res.daysLeft > maxDays) return false;
       }
 
       if (q) {
@@ -285,15 +204,13 @@ export function DashboardView({
       if (sortBy === 'status') {
         return statusOrder[ra.status] - statusOrder[rb.status] || ra.daysLeft - rb.daysLeft;
       }
-      if (ra.isClosed !== rb.isClosed) return ra.isClosed ? 1 : -1;
       return ra.daysLeft - rb.daysLeft;
     });
   }, [
-    jobs,
+    openJobs,
     resultsMap,
     trackedMap,
     filter,
-    verificationFilter,
     category,
     educationFilter,
     stateFilter,
@@ -305,7 +222,6 @@ export function DashboardView({
 
   const hasActiveFilters =
     filter !== 'all' ||
-    verificationFilter !== 'active_all' ||
     category !== 'All' ||
     educationFilter !== 'All' ||
     stateFilter !== 'All' ||
@@ -315,7 +231,7 @@ export function DashboardView({
 
   const resetAllFilters = () => {
     setFilter('all');
-    setVerificationFilter('active_all');
+    setVerificationFilter('verified');
     setCategory('All');
     setEducationFilter('All');
     setStateFilter('All');
@@ -366,31 +282,7 @@ export function DashboardView({
         </button>
       </div>
 
-      {/* Honest Data Verification Notice when catalog only has sample/pending data */}
-      {stats.verifiedCount === 0 && (
-        <div className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2.5 text-sm text-[#475569] dark:text-[#CBD5E1]">
-            <Info className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
-            <span>
-              Showing{' '}
-              <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">Sample / Demo</span>{' '}
-              and{' '}
-              <span className="font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
-                Pending Verification
-              </span>{' '}
-              reference records ({stats.sampleCount} sample open, {stats.closedCount} expired).
-              Verify dates, vacancies, and fees in official PDFs before applying.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('sources')}
-            className="self-start sm:self-auto text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] hover:underline whitespace-nowrap shrink-0"
-          >
-            Open Source Directory
-          </button>
-        </div>
-      )}
+      {/* Verified-only empty/error notice */}
 
       {/* Incomplete profile callout */}
       {completion.overallPercentage < 60 && (
@@ -433,7 +325,7 @@ export function DashboardView({
         <button
           type="button"
           onClick={() => {
-            setVerificationFilter('active_all');
+            setVerificationFilter('verified');
             setFilter('eligible');
             setPage(1);
           }}
@@ -446,14 +338,14 @@ export function DashboardView({
             {stats.eligibleVerifiedOpen}
           </div>
           <div className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1 tabular-nums">
-            +{stats.eligibleSampleOpen} sample/demo matches
+            {stats.verifiedCount} active verified notice{stats.verifiedCount === 1 ? '' : 's'}
           </div>
         </button>
 
         <button
           type="button"
           onClick={() => {
-            setVerificationFilter('active_all');
+            setVerificationFilter('verified');
             setFilter('manual_verification');
             setPage(1);
           }}
@@ -597,50 +489,6 @@ export function DashboardView({
                   <div className="flex items-center justify-between text-xs text-[#475569] dark:text-[#CBD5E1] pt-3 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
                     <span>{formatVacancies(job.vacancies)}</span>
                     <span>{formatFee(res.applicableFee)}</span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* Recently Listed Reference Notices */}
-      {recentlyPublished.length > 0 && verifiedHighlights.length === 0 && (
-        <section className="space-y-3">
-          <h2 className="font-display text-lg font-semibold text-[#142D4E] dark:text-[#F1F5F9]">
-            Recently listed reference notices
-          </h2>
-          <div className="grid md:grid-cols-3 gap-4">
-            {recentlyPublished.map((job) => {
-              const res = resultsMap[job.id];
-              return (
-                <button
-                  key={job.id}
-                  type="button"
-                  onClick={() => onSelectJob(job.id)}
-                  className="bg-white dark:bg-[#18253D] border border-[#E2E8F0] dark:border-[#334155] rounded-xl p-5 text-left hover:border-[#93C5FD] dark:hover:border-[#3B82F6] transition-colors flex flex-col justify-between gap-2.5"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2 text-xs text-[#64748B] dark:text-[#94A3B8]">
-                      <span className="truncate">{job.shortOrg}</span>
-                      <span className="text-[#B45309] dark:text-[#FBBF24] shrink-0">
-                        {shortVerificationLabel(job.verificationStatus)}
-                      </span>
-                    </div>
-                    <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] mt-1 leading-snug">
-                      {job.title}
-                    </h3>
-                  </div>
-                  <div className="flex items-center justify-between text-xs text-[#64748B] dark:text-[#94A3B8] pt-2.5 border-t border-[#E2E8F0] dark:border-[#334155] tabular-nums">
-                    <span>{job.publicationDate ? formatIndianDate(job.publicationDate) : '—'}</span>
-                    <span>
-                      {res?.status === 'eligible'
-                        ? 'Eligible'
-                        : res?.status === 'manual_verification'
-                        ? 'Manual verify'
-                        : 'Not eligible'}
-                    </span>
                   </div>
                 </button>
               );
@@ -811,13 +659,9 @@ export function DashboardView({
               setPage(1);
             }}
             aria-label="Filter by verification status"
-            className="w-auto min-w-[180px]"
+            className="w-auto min-w-[200px]"
           >
-            <option value="active_all">Status: Open / Active</option>
-            <option value="verified">Verified Official</option>
-            <option value="pending">Pending Verification</option>
-            <option value="sample">Sample / Demo</option>
-            <option value="closed">Expired / Closed ({stats.closedCount})</option>
+            <option value="verified">Status: Verified Open ({stats.verifiedCount})</option>
           </Select>
 
           <Select
@@ -958,16 +802,54 @@ export function DashboardView({
                 {filteredJobs.length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-12 px-5 text-center">
-                      <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
-                        No notifications match the current filters.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={resetAllFilters}
-                        className="mt-3 text-sm font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
-                      >
-                        Clear all filters
-                      </button>
+                      {openJobs.length === 0 && jobsLoadError ? (
+                        <>
+                          <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                            Unable to load verified official notifications.
+                          </p>
+                          <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1 max-w-md mx-auto">
+                            {jobsLoadError}
+                          </p>
+                          {onRetrySync && (
+                            <button
+                              type="button"
+                              onClick={onRetrySync}
+                              className="mt-3 text-sm font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                            >
+                              Retry sync
+                            </button>
+                          )}
+                        </>
+                      ) : openJobs.length === 0 ? (
+                        <>
+                          <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                            No verified official notifications available right now.
+                          </p>
+                          <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+                            Sample, demo, pending, expired, and cancelled records are hidden from your dashboard.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => onNavigate('sources')}
+                            className="mt-3 text-sm font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                          >
+                            Open Source Directory
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-sm font-medium text-[#0F172A] dark:text-[#F1F5F9]">
+                            No notifications match the current filters.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={resetAllFilters}
+                            className="mt-3 text-sm font-medium text-[#2563EB] dark:text-[#60A5FA] hover:underline"
+                          >
+                            Clear all filters
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 )}
@@ -1056,16 +938,42 @@ export function DashboardView({
           })}
 
           {filteredJobs.length === 0 && (
-            <EmptyState
-              icon={<Info className="w-5 h-5" />}
-              title="No matching notifications"
-              description="Try clearing a filter or broadening your qualification, state, or deadline range."
-              action={
-                <Button variant="secondary" size="sm" onClick={resetAllFilters}>
-                  Clear all filters
-                </Button>
-              }
-            />
+            openJobs.length === 0 && jobsLoadError ? (
+              <EmptyState
+                icon={<AlertCircle className="w-5 h-5" />}
+                title="Unable to load verified official notifications"
+                description={jobsLoadError}
+                action={
+                  onRetrySync ? (
+                    <Button variant="secondary" size="sm" onClick={onRetrySync}>
+                      Retry sync
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : openJobs.length === 0 ? (
+              <EmptyState
+                icon={<Info className="w-5 h-5" />}
+                title="No verified official notifications available right now."
+                description="Sample, demo, pending, expired, and cancelled records are hidden from your dashboard."
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => onNavigate('sources')}>
+                    Open Source Directory
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                icon={<Info className="w-5 h-5" />}
+                title="No matching notifications"
+                description="Try clearing a filter or broadening your qualification, state, or deadline range."
+                action={
+                  <Button variant="secondary" size="sm" onClick={resetAllFilters}>
+                    Clear all filters
+                  </Button>
+                }
+              />
+            )
           )}
         </div>
 

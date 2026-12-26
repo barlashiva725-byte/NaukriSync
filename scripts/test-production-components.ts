@@ -29,6 +29,7 @@ import {
   type FirestoreQueryLike,
   type FirestoreQuerySnapshotLike,
   type FirestoreTimestampLike,
+  type FirestoreTransactionLike,
   type FirestoreWriteBatchLike,
   type TimestampFactory,
 } from '../server/scanner/firestoreScannerRepository';
@@ -77,6 +78,7 @@ function createClock(startIso: string): TimestampFactory & { tick(ms?: number): 
  */
 class FakeFirestoreClient implements FirestoreLikeClient {
   public readonly store = new Map<string, Map<string, Record<string, unknown>>>();
+  private txChain: Promise<unknown> = Promise.resolve();
 
   private ensureCol(path: string): Map<string, Record<string, unknown>> {
     let col = this.store.get(path);
@@ -230,6 +232,36 @@ class FakeFirestoreClient implements FirestoreLikeClient {
       },
     };
     return batchObj;
+  }
+
+  runTransaction<T>(fn: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T> {
+    const next = this.txChain.then(async () => {
+      const tx: FirestoreTransactionLike = {
+        get: (ref) => ref.get(),
+        create: (ref, data) => {
+          void ref.create(data);
+          return tx;
+        },
+        set: (ref, data, options) => {
+          void ref.set(data, options);
+          return tx;
+        },
+        update: (ref, data) => {
+          void ref.update(data);
+          return tx;
+        },
+        delete: (ref) => {
+          void ref.delete();
+          return tx;
+        },
+      };
+      return fn(tx);
+    });
+    this.txChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 }
 

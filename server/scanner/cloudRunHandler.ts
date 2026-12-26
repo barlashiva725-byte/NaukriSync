@@ -45,9 +45,13 @@ export interface DiscoveryHandlerConfig {
   minIntervalBetweenRunsMs?: number;
   /** Optional hard execution timeout guard for a single discovery invocation (ms). */
   maxRunDurationMs?: number;
+  /** Optional bounded wait after timeout for the in-flight pipeline to settle before deciding whether to release the lock. */
+  timeoutSettlementMs?: number;
+  /** Optional external shutdown signal (e.g., SIGTERM/SIGINT from server entrypoint). */
+  signal?: AbortSignal;
   /** Optional distributed lock key (defaults to SCANNER_CONFIG.automation.defaultLockKey). */
   lockKey?: string;
-  /** Optional distributed lock lease TTL in ms (defaults to SCANNER_CONFIG.automation.defaultLockTtlMs). */
+  /** Optional distributed lock lease TTL in ms (defaults to SCANNER_CONFIG.automation.defaultLockTtlMs; must be >= maxRunDurationMs). */
   lockTtlMs?: number;
   /** Optional instance identifier included in lock ownerId for debugging multi-instance contention. */
   instanceId?: string;
@@ -93,6 +97,109 @@ function validateDiscoveryRequestBody(raw: unknown):
   };
 }
 
+function createFencedRepositoryProxy(
+  repo: ScannerRepository,
+  assertOwnership: () => void
+): ScannerRepository {
+  const base = repo as ScannerRepository & {
+    saveUserAlertsWithCreated?: (
+      alerts: DailyUserAlert[]
+    ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
+  };
+
+  return {
+    ...(repo.listActiveSources ? { listActiveSources: () => repo.listActiveSources!() } : {}),
+    listExistingJobs: () => repo.listExistingJobs(),
+    listKnownContentHashes: () => repo.listKnownContentHashes(),
+    upsertJob: async (job, contentHash) => {
+      assertOwnership();
+      return repo.upsertJob(job, contentHash);
+    },
+    recordScanRun: async (run) => {
+      assertOwnership();
+      return repo.recordScanRun(run);
+    },
+    ...(repo.listAmendments ? { listAmendments: () => repo.listAmendments!() } : {}),
+    ...(repo.saveAmendment
+      ? {
+          saveAmendment: async (record) => {
+            assertOwnership();
+            return repo.saveAmendment!(record);
+          },
+        }
+      : {}),
+    ...(repo.listOriginalSnapshots ? { listOriginalSnapshots: () => repo.listOriginalSnapshots!() } : {}),
+    ...(repo.saveOriginalSnapshot
+      ? {
+          saveOriginalSnapshot: async (snapshot) => {
+            assertOwnership();
+            return repo.saveOriginalSnapshot!(snapshot);
+          },
+        }
+      : {}),
+    ...(repo.listRegisteredUsers ? { listRegisteredUsers: () => repo.listRegisteredUsers!() } : {}),
+    ...(repo.saveUserAlerts
+      ? {
+          saveUserAlerts: async (alerts) => {
+            assertOwnership();
+            return repo.saveUserAlerts!(alerts);
+          },
+        }
+      : {}),
+    ...(typeof base.saveUserAlertsWithCreated === 'function'
+      ? {
+          saveUserAlertsWithCreated: async (alerts: DailyUserAlert[]) => {
+            assertOwnership();
+            return base.saveUserAlertsWithCreated!(alerts);
+          },
+        }
+      : {}),
+    ...(repo.listDeferredDetailUrls ? { listDeferredDetailUrls: (sourceId) => repo.listDeferredDetailUrls!(sourceId) } : {}),
+    ...(repo.saveDeferredDetailUrls
+      ? {
+          saveDeferredDetailUrls: async (sourceId, urls) => {
+            assertOwnership();
+            return repo.saveDeferredDetailUrls!(sourceId, urls);
+          },
+        }
+      : {}),
+    ...(repo.listDeferredDetailEntries
+      ? { listDeferredDetailEntries: (sourceId) => repo.listDeferredDetailEntries!(sourceId) }
+      : {}),
+    ...(repo.saveDeferredDetailEntries
+      ? {
+          saveDeferredDetailEntries: async (sourceId, entries) => {
+            assertOwnership();
+            return repo.saveDeferredDetailEntries!(sourceId, entries);
+          },
+        }
+      : {}),
+    ...(repo.updateDeferredDetailEntries
+      ? {
+          updateDeferredDetailEntries: async (sourceId, updater) => {
+            assertOwnership();
+            return repo.updateDeferredDetailEntries!(sourceId, updater);
+          },
+        }
+      : {}),
+    // Allow summary persistence for this run's unique executionId even after lock loss so audit history is kept
+    ...(repo.saveExecutionSummary
+      ? { saveExecutionSummary: (record) => repo.saveExecutionSummary!(record) }
+      : {}),
+    ...(repo.listExecutionSummaries ? { listExecutionSummaries: (limit) => repo.listExecutionSummaries!(limit) } : {}),
+    ...(repo.getSourceHealth ? { getSourceHealth: (sourceId) => repo.getSourceHealth!(sourceId) } : {}),
+    ...(repo.saveSourceHealth
+      ? {
+          saveSourceHealth: async (snapshot) => {
+            assertOwnership();
+            return repo.saveSourceHealth!(snapshot);
+          },
+        }
+      : {}),
+    ...(repo.listSourceHealth ? { listSourceHealth: () => repo.listSourceHealth!() } : {}),
+  } as ScannerRepository;
+}
+
 export function createHealthHandler(options?: {
   checkReady?: () => Promise<boolean> | boolean;
 }) {
@@ -117,11 +224,23 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
   const logger = config.log ?? defaultLog;
   const minIntervalMs = Math.max(0, config.minIntervalBetweenRunsMs ?? 0);
   const maxRunDurationMs = Math.max(100, config.maxRunDurationMs ?? 480_000);
-  const lockKey = config.lockKey?.trim() || SCANNER_CONFIG.automation.defaultLockKey;
-  const lockTtlMs = Math.max(
-    1_000,
-    Math.min(config.lockTtlMs ?? SCANNER_CONFIG.automation.defaultLockTtlMs, 3_600_000)
+  const timeoutSettlementMs = Math.max(
+    0,
+    config.timeoutSettlementMs ?? SCANNER_CONFIG.automation.defaultTimeoutSettlementMs
   );
+  const lockKey = config.lockKey?.trim() || SCANNER_CONFIG.automation.defaultLockKey;
+  const requestedLockTtlMs = config.lockTtlMs ?? SCANNER_CONFIG.automation.defaultLockTtlMs;
+  if (requestedLockTtlMs < maxRunDurationMs) {
+    throw new Error(
+      `INVALID_LOCK_CONFIG: lockTtlMs (${requestedLockTtlMs}) must be >= maxRunDurationMs (${maxRunDurationMs}).`
+    );
+  }
+  const lockTtlMs = Math.max(1_000, Math.min(requestedLockTtlMs, 3_600_000));
+  if (lockTtlMs < maxRunDurationMs) {
+    throw new Error(
+      `INVALID_LOCK_CONFIG: lockTtlMs (${lockTtlMs}) must be >= maxRunDurationMs (${maxRunDurationMs}).`
+    );
+  }
   const instanceId = (config.instanceId?.trim() || `inst-${randomUUID().slice(0, 8)}`).slice(0, 48);
   let runInProgress = false;
   let lastRunCompletedAtMs = 0;
@@ -184,23 +303,28 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       return;
     }
 
-    if (runInProgress) {
-      res.status(409).json({ ok: false, error: 'A discovery run is already in progress.' });
+    // Fail closed if distributed execution lock methods are not implemented on the repository
+    if (
+      typeof config.repository.acquireExecutionLock !== 'function' ||
+      typeof config.repository.renewExecutionLock !== 'function' ||
+      typeof config.repository.releaseExecutionLock !== 'function'
+    ) {
+      logger({
+        severity: 'ERROR',
+        event: 'discovery_lock_unconfigured',
+        timestamp: new Date().toISOString(),
+        lockKey,
+      });
+      res.status(503).json({
+        ok: false,
+        error: 'Distributed execution lock repository methods are required.',
+      });
       return;
     }
 
-    if (minIntervalMs > 0 && lastRunCompletedAtMs > 0) {
-      const elapsed = Date.now() - lastRunCompletedAtMs;
-      if (elapsed < minIntervalMs) {
-        const retryAfterSec = Math.max(1, Math.ceil((minIntervalMs - elapsed) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSec));
-        res.status(429).json({
-          ok: false,
-          error: 'Discovery run requested too soon after previous run.',
-          retryAfterSeconds: retryAfterSec,
-        });
-        return;
-      }
+    if (runInProgress) {
+      res.status(409).json({ ok: false, error: 'A discovery run is already in progress.' });
+      return;
     }
 
     const invocationStartMs = Date.now();
@@ -208,97 +332,207 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
     const executionId = `exec-${invocationStartMs.toString(36)}-${randomUUID().slice(0, 8)}`;
     const lockOwnerId = `${instanceId}:${executionId}`;
     let distributedLockAcquired = false;
+    let fencingToken: number | undefined;
 
-    if (config.repository.acquireExecutionLock) {
-      try {
-        const lockResult = await config.repository.acquireExecutionLock(
-          lockKey,
-          lockOwnerId,
-          lockTtlMs,
-          new Date(invocationStartMs)
-        );
-        if (!lockResult.acquired) {
-          logger({
-            severity: 'WARNING',
-            event: 'discovery_lock_contention',
-            timestamp: new Date().toISOString(),
-            executionId,
-            lockKey,
-            existingExpiresAt: lockResult.existingExpiresAt,
-          });
-          res.status(409).json({
-            ok: false,
-            error: 'A discovery run is already in progress on another worker.',
-          });
-          return;
-        }
-        distributedLockAcquired = true;
-        if (lockResult.recoveredExpiredLock) {
-          logger({
-            severity: 'WARNING',
-            event: 'discovery_expired_lock_recovered',
-            timestamp: new Date().toISOString(),
-            executionId,
-            lockKey,
-          });
-        }
-      } catch {
+    try {
+      const lockResult = await config.repository.acquireExecutionLock(
+        lockKey,
+        lockOwnerId,
+        lockTtlMs,
+        new Date(invocationStartMs)
+      );
+      if (!lockResult.acquired) {
         logger({
-          severity: 'ERROR',
-          event: 'discovery_lock_acquire_error',
+          severity: 'WARNING',
+          event: 'discovery_lock_contention',
           timestamp: new Date().toISOString(),
           executionId,
           lockKey,
+          existingExpiresAt: lockResult.existingExpiresAt,
         });
-        res.status(503).json({
+        res.status(409).json({
           ok: false,
-          error: 'Unable to coordinate discovery execution lock.',
+          error: 'A discovery run is already in progress on another worker.',
         });
         return;
       }
+      distributedLockAcquired = true;
+      fencingToken = lockResult.fencingToken ?? lockResult.lock?.fencingToken;
+      if (lockResult.recoveredExpiredLock) {
+        logger({
+          severity: 'WARNING',
+          event: 'discovery_expired_lock_recovered',
+          timestamp: new Date().toISOString(),
+          executionId,
+          lockKey,
+          fencingToken,
+        });
+      }
+    } catch {
+      logger({
+        severity: 'ERROR',
+        event: 'discovery_lock_acquire_error',
+        timestamp: new Date().toISOString(),
+        executionId,
+        lockKey,
+      });
+      res.status(503).json({
+        ok: false,
+        error: 'Unable to coordinate discovery execution lock.',
+      });
+      return;
     }
 
     runInProgress = true;
     const abortController = new AbortController();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let renewHandle: ReturnType<typeof setInterval> | undefined;
+    let renewInFlight = false;
+    let lockLost = false;
+    let lockReleaseDeferred = false;
+    let pipelineSettled = true;
     let pipelinePersistedSummary = false;
     let totalSourcesCount = 0;
+    let latestProgress: Partial<import('./scannerConfig').ScanExecutionSummaryRecord> = {};
 
-    if (distributedLockAcquired && config.repository.renewExecutionLock) {
-      const renewIntervalMs = Math.max(500, Math.floor(lockTtlMs / 3));
-      renewHandle = setInterval(() => {
-        void config.repository.renewExecutionLock?.(lockKey, lockOwnerId, lockTtlMs, new Date()).catch(() => {});
-      }, renewIntervalMs);
-      renewHandle.unref?.();
+    const onExternalAbort = () => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(
+          config.signal?.reason instanceof Error
+            ? config.signal.reason
+            : new Error('EXECUTION_CANCELLED: external shutdown signal received')
+        );
+      }
+    };
+    if (config.signal) {
+      if (config.signal.aborted) {
+        onExternalAbort();
+      } else {
+        config.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
 
+    const assertOwnership = () => {
+      if (lockLost) {
+        throw new Error('EXECUTION_CANCELLED: distributed lock ownership lost');
+      }
+    };
+
     try {
+      // Cross-instance persistent cooldown check (serialized inside lock)
+      if (minIntervalMs > 0) {
+        let lastCompletedMs = lastRunCompletedAtMs;
+        if (config.repository.getExecutionState) {
+          const state = await config.repository.getExecutionState(lockKey);
+          if (state && typeof state.lastCompletedAtMs === 'number') {
+            lastCompletedMs = Math.max(lastCompletedMs, state.lastCompletedAtMs);
+          }
+        }
+        if (lastCompletedMs > 0) {
+          const elapsed = Date.now() - lastCompletedMs;
+          if (elapsed < minIntervalMs) {
+            const retryAfterSec = Math.max(1, Math.ceil((minIntervalMs - elapsed) / 1000));
+            res.setHeader('Retry-After', String(retryAfterSec));
+            res.status(429).json({
+              ok: false,
+              error: 'Discovery run requested too soon after previous run.',
+              retryAfterSeconds: retryAfterSec,
+            });
+            return;
+          }
+        }
+      }
+
+      const renewIntervalMs = Math.max(250, Math.floor(lockTtlMs / 3));
+      renewHandle = setInterval(() => {
+        if (lockLost || renewInFlight || abortController.signal.aborted) return;
+        renewInFlight = true;
+        void config.repository
+          .renewExecutionLock!(lockKey, lockOwnerId, lockTtlMs, new Date(), fencingToken)
+          .then((renewed) => {
+            if (!renewed) {
+              lockLost = true;
+              if (renewHandle) clearInterval(renewHandle);
+              logger({
+                severity: 'ERROR',
+                event: 'discovery_lock_lost',
+                timestamp: new Date().toISOString(),
+                executionId,
+                lockKey,
+                fencingToken,
+              });
+              if (!abortController.signal.aborted) {
+                abortController.abort(new Error('EXECUTION_CANCELLED: lock ownership lost during renewal'));
+              }
+            }
+          })
+          .catch((renewErr) => {
+            lockLost = true;
+            if (renewHandle) clearInterval(renewHandle);
+            logger({
+              severity: 'ERROR',
+              event: 'discovery_lock_renewal_failed',
+              timestamp: new Date().toISOString(),
+              executionId,
+              lockKey,
+              fencingToken,
+              error: redactSensitiveText(
+                renewErr instanceof Error ? renewErr.message : 'renewal error',
+                160
+              ),
+            });
+            if (!abortController.signal.aborted) {
+              abortController.abort(new Error('EXECUTION_CANCELLED: lock renewal failed'));
+            }
+          })
+          .finally(() => {
+            renewInFlight = false;
+          });
+      }, renewIntervalMs);
+      renewHandle.unref?.();
+
       const sources = config.getSources
         ? await config.getSources({ onlyAutomatable: parsedBody.onlyAutomatable })
         : getOfficialScanSources({ onlyAutomatable: parsedBody.onlyAutomatable });
       totalSourcesCount = sources.length;
 
       timeoutHandle = setTimeout(() => {
-        abortController.abort(new Error(`EXECUTION_TIMEOUT: exceeded ${maxRunDurationMs}ms`));
+        if (!abortController.signal.aborted) {
+          abortController.abort(new Error(`EXECUTION_TIMEOUT: exceeded ${maxRunDurationMs}ms`));
+        }
       }, maxRunDurationMs);
       timeoutHandle.unref?.();
 
-      const pipelinePromise = runDiscoveryPipeline(sources, config.repository, {
+      const fencedRepo = createFencedRepositoryProxy(config.repository, assertOwnership);
+
+      pipelineSettled = false;
+      const pipelinePromise = runDiscoveryPipeline(sources, fencedRepo, {
         fetchFn: config.fetchFn,
         enableGeminiExtraction: parsedBody.enableGeminiExtraction,
         enablePdfExtraction: parsedBody.enablePdfExtraction,
         executionId,
         trigger: 'scheduled_http',
         lockOwnerId,
+        fencingToken,
+        assertOwnership,
+        onProgress: (partial) => {
+          latestProgress = { ...latestProgress, ...partial };
+        },
         signal: abortController.signal,
-        onAlertsSaved: config.onAlertsPersisted,
+        onAlertsSaved: async (alerts, runSummary) => {
+          if (!lockLost && !runSummary.cancelled && config.onAlertsPersisted) {
+            await config.onAlertsPersisted(alerts, runSummary);
+          }
+        },
+      });
+      pipelinePromise.finally(() => {
+        pipelineSettled = true;
       });
       // Prevent Node unhandledRejection if timeout wins Promise.race before pipeline settles
       pipelinePromise.catch(() => {});
 
       let onAbortReject: (() => void) | undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
+      const abortPromise = new Promise<never>((_, reject) => {
         onAbortReject = () => {
           reject(
             abortController.signal.reason instanceof Error
@@ -306,22 +540,84 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
               : new Error(`EXECUTION_TIMEOUT: exceeded ${maxRunDurationMs}ms`)
           );
         };
-        abortController.signal.addEventListener('abort', onAbortReject, { once: true });
+        if (abortController.signal.aborted) {
+          onAbortReject();
+        } else {
+          abortController.signal.addEventListener('abort', onAbortReject, { once: true });
+        }
       });
 
-      const summary = await Promise.race([pipelinePromise, timeoutPromise]).finally(() => {
-        if (onAbortReject) abortController.signal.removeEventListener('abort', onAbortReject);
-      });
-      pipelinePersistedSummary = true;
+      let summary: PipelineSummary;
+      try {
+        summary = await Promise.race([pipelinePromise, abortPromise]).finally(() => {
+          if (onAbortReject) abortController.signal.removeEventListener('abort', onAbortReject);
+        });
+      } catch (raceErr) {
+        // Bounded grace period so we only release the lock once the pipeline has truly stopped mutating state
+        if (!pipelineSettled && timeoutSettlementMs > 0) {
+          let settleTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            pipelinePromise.then(
+              () => undefined,
+              () => undefined
+            ),
+            new Promise<void>((resolve) => {
+              settleTimer = setTimeout(resolve, timeoutSettlementMs);
+              settleTimer.unref?.();
+            }),
+          ]).finally(() => {
+            if (settleTimer) clearTimeout(settleTimer);
+          });
+        }
+        throw raceErr;
+      }
 
-      if (config.onRunComplete) {
+      if (!summary.summaryPersistenceFailed) {
+        pipelinePersistedSummary = true;
+      }
+
+      if (lockLost) {
+        const lostMsg = 'Discovery run lost distributed lock ownership before completion.';
+        logger({
+          severity: 'ERROR',
+          event: 'discovery_run_lock_lost',
+          timestamp: new Date().toISOString(),
+          executionId: summary.executionId,
+          lockKey,
+          fencingToken,
+        });
+        res.status(409).json({
+          ok: false,
+          executionId: summary.executionId,
+          status: 'cancelled',
+          cancelled: true,
+          lockLost: true,
+          error: lostMsg,
+        });
+        return;
+      }
+
+      if (!summary.cancelled && config.onRunComplete) {
         await config.onRunComplete(summary);
       }
 
-      lastRunCompletedAtMs = Date.now();
+      // Only record cooldown for success or partial runs so failed/cancelled runs never block recovery
+      if (summary.status === 'success' || summary.status === 'partial') {
+        const completedAtMs = Date.now();
+        lastRunCompletedAtMs = completedAtMs;
+        if (config.repository.recordExecutionCompleted) {
+          await config.repository.recordExecutionCompleted(lockKey, completedAtMs, summary.executionId);
+        }
+      }
 
       logger({
-        severity: summary.sourcesFailed > 0 || summary.cancelled ? 'WARNING' : 'INFO',
+        severity:
+          summary.sourcesFailed > 0 ||
+          summary.cancelled ||
+          summary.healthPersistenceFailed ||
+          summary.summaryPersistenceFailed
+            ? 'WARNING'
+            : 'INFO',
         event: summary.cancelled ? 'discovery_run_cancelled' : 'discovery_run_completed',
         timestamp: summary.completedAt,
         executionId: summary.executionId,
@@ -332,6 +628,11 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         sourcesFailed: summary.sourcesFailed,
         sourcesSkipped: summary.sourcesSkipped,
         deferredUrlsCount: summary.deferredUrlsCount,
+        deferredQueueTruncatedCount: summary.deferredQueueTruncatedCount,
+        healthPersistenceFailed: summary.healthPersistenceFailed,
+        summaryPersistenceFailed: summary.summaryPersistenceFailed,
+        fencingToken,
+        lockLost,
         fetchesSucceeded: summary.fetchesSucceeded,
         fetchesFailed: summary.fetchesFailed,
         retriesTotal: summary.retriesTotal,
@@ -361,6 +662,12 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         sourcesFailed: summary.sourcesFailed,
         sourcesSkipped: summary.sourcesSkipped,
         deferredUrlsCount: summary.deferredUrlsCount,
+        deferredQueueTruncatedCount: summary.deferredQueueTruncatedCount,
+        healthPersistenceFailed: summary.healthPersistenceFailed,
+        summaryPersistenceFailed: summary.summaryPersistenceFailed,
+        fencingToken,
+        lockLost,
+        lockReleaseDeferred,
         skippedSourceReasons: summary.skippedSourceReasons,
         fetchesSucceeded: summary.fetchesSucceeded,
         fetchesFailed: summary.fetchesFailed,
@@ -384,9 +691,16 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unexpected discovery failure';
-      const isTimeout = errMsg.startsWith('EXECUTION_TIMEOUT:') || errMsg.includes('EXECUTION_CANCELLED:');
+      const isTimeoutOrCancel =
+        errMsg.startsWith('EXECUTION_TIMEOUT:') ||
+        errMsg.includes('EXECUTION_CANCELLED:') ||
+        lockLost;
+      const isTimeout = errMsg.startsWith('EXECUTION_TIMEOUT:');
       if (!abortController.signal.aborted) {
         abortController.abort(err instanceof Error ? err : new Error(errMsg));
+      }
+      if (!pipelineSettled && distributedLockAcquired) {
+        lockReleaseDeferred = true;
       }
 
       const completedAtIso = new Date().toISOString();
@@ -399,22 +713,33 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
             startedAt: startedAtIso,
             completedAt: completedAtIso,
             durationMs,
-            status: isTimeout ? 'cancelled' : 'failed',
-            sourcesTotal: totalSourcesCount,
-            sourcesAttempted: 0,
-            sourcesSucceeded: 0,
-            sourcesFailed: isTimeout ? 0 : 1,
-            sourcesSkipped: 0,
-            deferredUrlsCount: 0,
-            newJobs: 0,
-            verifiedJobs: 0,
-            pendingJobs: 0,
-            updatedJobs: 0,
-            duplicatesSkipped: 0,
-            retriesTotal: 0,
-            errorCategories: { [isTimeout ? 'timeout' : 'internal_error']: 1 },
+            status: isTimeoutOrCancel ? 'cancelled' : 'failed',
+            sourcesTotal: latestProgress.sourcesTotal ?? totalSourcesCount,
+            sourcesAttempted: latestProgress.sourcesAttempted ?? 0,
+            sourcesSucceeded: latestProgress.sourcesSucceeded ?? 0,
+            sourcesFailed: latestProgress.sourcesFailed ?? (isTimeoutOrCancel ? 0 : 1),
+            sourcesSkipped: latestProgress.sourcesSkipped ?? 0,
+            deferredUrlsCount: latestProgress.deferredUrlsCount ?? 0,
+            ...(latestProgress.deferredQueueTruncatedCount
+              ? { deferredQueueTruncatedCount: latestProgress.deferredQueueTruncatedCount }
+              : {}),
+            newJobs: latestProgress.newJobs ?? 0,
+            verifiedJobs: latestProgress.verifiedJobs ?? 0,
+            pendingJobs: latestProgress.pendingJobs ?? 0,
+            updatedJobs: latestProgress.updatedJobs ?? 0,
+            duplicatesSkipped: latestProgress.duplicatesSkipped ?? 0,
+            retriesTotal: latestProgress.retriesTotal ?? 0,
+            errorCategories: {
+              ...(latestProgress.errorCategories ?? {}),
+              [lockLost ? 'lock_lost' : isTimeout ? 'timeout' : isTimeoutOrCancel ? 'cancelled' : 'internal_error']: 1,
+            },
             lastErrorSummary: redactSensitiveText(errMsg, 240),
             lockOwnerId,
+            ...(fencingToken !== undefined ? { fencingToken } : {}),
+            ...(lockLost ? { lockLost: true } : {}),
+            ...(lockReleaseDeferred ? { lockReleaseDeferred: true } : {}),
+            ...(latestProgress.healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
+            ...(latestProgress.summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
             schedulerActive: false,
             autoPublishAllowed: false,
           });
@@ -425,33 +750,79 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
 
       logger({
         severity: 'ERROR',
-        event: isTimeout ? 'discovery_run_timeout' : 'discovery_run_failed',
+        event: lockLost
+          ? 'discovery_run_lock_lost'
+          : isTimeout
+          ? 'discovery_run_timeout'
+          : isTimeoutOrCancel
+          ? 'discovery_run_cancelled'
+          : 'discovery_run_failed',
         timestamp: completedAtIso,
         executionId,
         durationMs,
-        errorClass: isTimeout ? 'timeout' : 'internal_error',
+        fencingToken,
+        lockLost,
+        lockReleaseDeferred,
+        errorClass: lockLost ? 'lock_lost' : isTimeout ? 'timeout' : isTimeoutOrCancel ? 'cancelled' : 'internal_error',
       });
-      res.status(isTimeout ? 504 : 500).json({
+      res.status(lockLost ? 409 : isTimeoutOrCancel ? 504 : 500).json({
         ok: false,
         executionId,
-        error: isTimeout
+        ...(lockLost ? { lockLost: true } : {}),
+        ...(lockReleaseDeferred ? { lockReleaseDeferred: true } : {}),
+        error: lockLost
+          ? 'Discovery run lost distributed lock ownership.'
+          : isTimeout
           ? 'Discovery run exceeded execution time limit.'
+          : isTimeoutOrCancel
+          ? 'Discovery run was cancelled.'
           : 'Discovery run failed unexpectedly.',
       });
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (renewHandle) clearInterval(renewHandle);
-      if (distributedLockAcquired && config.repository.releaseExecutionLock) {
-        try {
-          await config.repository.releaseExecutionLock(lockKey, lockOwnerId);
-        } catch {
+      if (config.signal) {
+        config.signal.removeEventListener('abort', onExternalAbort);
+      }
+      if (distributedLockAcquired) {
+        if (!pipelineSettled) {
+          lockReleaseDeferred = true;
           logger({
             severity: 'WARNING',
-            event: 'discovery_lock_release_error',
+            event: 'discovery_lock_release_deferred',
             timestamp: new Date().toISOString(),
             executionId,
             lockKey,
+            fencingToken,
           });
+        } else if (!lockLost) {
+          try {
+            const releaseRes = await config.repository.releaseExecutionLock!(
+              lockKey,
+              lockOwnerId,
+              fencingToken
+            );
+            if (!releaseRes.released && releaseRes.reason !== 'not_found') {
+              logger({
+                severity: 'WARNING',
+                event: 'discovery_lock_release_refused',
+                timestamp: new Date().toISOString(),
+                executionId,
+                lockKey,
+                fencingToken,
+                reason: releaseRes.reason,
+              });
+            }
+          } catch {
+            logger({
+              severity: 'WARNING',
+              event: 'discovery_lock_release_error',
+              timestamp: new Date().toISOString(),
+              executionId,
+              lockKey,
+              fencingToken,
+            });
+          }
         }
       }
       runInProgress = false;

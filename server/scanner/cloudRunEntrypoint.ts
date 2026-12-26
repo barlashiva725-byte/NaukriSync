@@ -33,6 +33,8 @@ export interface CloudRunServerConfig {
   port?: number;
   minIntervalBetweenRunsMs?: number;
   maxRunDurationMs?: number;
+  timeoutSettlementMs?: number;
+  signal?: AbortSignal;
   lockKey?: string;
   lockTtlMs?: number;
   instanceId?: string;
@@ -67,6 +69,8 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       fetchFn: config.fetchFn,
       minIntervalBetweenRunsMs: config.minIntervalBetweenRunsMs,
       maxRunDurationMs: config.maxRunDurationMs,
+      timeoutSettlementMs: config.timeoutSettlementMs,
+      signal: config.signal,
       lockKey: config.lockKey,
       lockTtlMs: config.lockTtlMs,
       instanceId: config.instanceId,
@@ -99,7 +103,11 @@ export function startCloudRunServer(config: CloudRunServerConfig) {
   const port = config.port ?? Number(process.env.PORT || 8080);
   const shutdownTimeoutMs = config.shutdownTimeoutMs ?? 10_000;
   const logger = config.log ?? ((entry: StructuredLogEntry) => console.log(JSON.stringify(entry)));
-  const app = createCloudRunApp(config);
+  const shutdownController = new AbortController();
+  const app = createCloudRunApp({
+    ...config,
+    signal: shutdownController.signal,
+  });
 
   const server = app.listen(port, '0.0.0.0', () => {
     logger({
@@ -119,6 +127,7 @@ export function startCloudRunServer(config: CloudRunServerConfig) {
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    shutdownController.abort(new Error(`EXECUTION_CANCELLED: server received ${signal}`));
     logger({
       severity: 'INFO',
       event: 'scanner_server_shutdown_started',

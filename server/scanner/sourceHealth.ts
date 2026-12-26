@@ -66,8 +66,10 @@ export interface SourceRunOutcomeInput {
   robotsStatus?: 'allowed_200' | 'missing_404_allowed' | 'blocked_403' | 'blocked_418' | 'server_error_5xx' | 'timeout_or_error' | 'not_checked';
   httpStatus?: number | null;
   captchaOrAuthDetected?: boolean;
+  allowlistBlocked?: boolean;
   tlsError?: boolean;
   dnsError?: boolean;
+  dnsPolicyBlocked?: boolean;
   timeoutError?: boolean;
   listingStructureChanged?: boolean;
   isSpaShell?: boolean;
@@ -119,17 +121,32 @@ export function classifySourceHealthFromOutcome(input: SourceRunOutcomeInput): {
       reason: input.reason || 'Source requires manual review (no automated adapter validated).',
     };
   }
+  if (input.allowlistBlocked || input.dnsPolicyBlocked) {
+    return {
+      state: 'access_restricted',
+      isTransient: false,
+      reason:
+        input.reason ||
+        (input.allowlistBlocked
+          ? 'Source URL blocked by exact per-source domain allowlist.'
+          : 'Source DNS resolution blocked by public-IP security policy.'),
+    };
+  }
+  if (input.tlsError) {
+    return {
+      state: 'access_restricted',
+      isTransient: false,
+      reason: input.reason || 'TLS certificate validation failed (non-transient security error).',
+    };
+  }
   if (
     input.robotsStatus === 'server_error_5xx' ||
     input.robotsStatus === 'timeout_or_error' ||
     (input.httpStatus !== undefined && input.httpStatus !== null && input.httpStatus >= 500) ||
     input.timeoutError ||
-    input.dnsError ||
-    input.tlsError
+    input.dnsError
   ) {
-    const tag = input.tlsError
-      ? 'TLS certificate error'
-      : input.dnsError
+    const tag = input.dnsError
       ? 'DNS resolution error'
       : input.timeoutError
       ? 'network timeout'
@@ -212,12 +229,21 @@ export function updateSourceHealthState(
 ): SourceHealthSnapshot {
   const classified = classifySourceHealthFromOutcome(outcome);
   const isPositive = classified.state === 'healthy' || classified.state === 'no_new_recruitment';
+  const isPolicySkippedNonFailure =
+    Boolean(outcome.isInactive) ||
+    (Boolean(outcome.isManualOnly) && classified.state === 'manual_review_required');
 
   const prevConsecutive = previous?.consecutiveFailures ?? 0;
   const prevTransient = previous?.consecutiveTransientErrors ?? 0;
-  const consecutiveFailures = isPositive ? 0 : prevConsecutive + 1;
+  const consecutiveFailures = isPositive
+    ? 0
+    : isPolicySkippedNonFailure
+    ? prevConsecutive
+    : prevConsecutive + 1;
   const consecutiveTransientErrors = isPositive
     ? 0
+    : isPolicySkippedNonFailure
+    ? prevTransient
     : classified.isTransient
     ? prevTransient + 1
     : 0;
@@ -229,8 +255,9 @@ export function updateSourceHealthState(
     lastHealthyAt: isPositive ? outcome.observedAt : previous?.lastHealthyAt ?? null,
     consecutiveFailures,
     consecutiveTransientErrors,
-    // Strictly requires repeated failures — NEVER flips on 1 error
+    // Strictly requires repeated failures — NEVER flips on 1 error or policy-skipped manual/inactive sources
     recommendDisableForReview:
+      !isPolicySkippedNonFailure &&
       consecutiveFailures >= REVIEW_DISABLE_FAILURE_THRESHOLD &&
       !classified.isTransient &&
       classified.state !== 'manual_review_required',

@@ -52,6 +52,13 @@ export interface AdapterExecutionContext {
   maxNoticesPerSource: number;
   /** Prior-run deferred detail URLs to prioritize before fresh tail URLs (still cap/robots/allowlist enforced). */
   resumeDeferredUrls?: readonly string[];
+  /** Optional cancellation signal propagated from pipeline/timeout/lock loss. */
+  signal?: AbortSignal;
+}
+
+export interface DetailUrlFailureRecord {
+  url: string;
+  reason: string;
 }
 
 export interface AdapterDiscoveryResult {
@@ -65,6 +72,12 @@ export interface AdapterDiscoveryResult {
   warnings: string[];
   detailPagesFetched: number;
   deferredDetailUrls?: string[];
+  /** Detail URLs successfully fetched/parsed this run (safe to remove from deferred queue after persistence). */
+  succeededDetailUrls?: string[];
+  /** Detail URLs that failed transiently (429/500/502/503/504/timeout/network) and should be re-queued with retry count. */
+  transientFailedDetailUrls?: DetailUrlFailureRecord[];
+  /** Detail URLs that failed permanently (404/410/403/418/robots/auth/captcha) and should move to terminal state. */
+  permanentFailedDetailUrls?: DetailUrlFailureRecord[];
   nextCursor?: string;
 }
 

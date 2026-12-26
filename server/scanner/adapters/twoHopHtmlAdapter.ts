@@ -206,10 +206,30 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
       let detailPagesAttempted = 0;
       const attemptedDetailUrls = new Set<string>();
       const deferredDetailUrls: string[] = [];
+      const succeededDetailUrls: string[] = [];
+      const transientFailedDetailUrls: Array<{ url: string; reason: string }> = [];
+      const permanentFailedDetailUrls: Array<{ url: string; reason: string }> = [];
       const enriched: RawFeedItem[] = [];
 
+      const isTransientDetailStatus = (status: number) =>
+        status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
       for (const item of orderedCandidates) {
-        if (enriched.length >= ctx.maxNoticesPerSource) break;
+        if (ctx.signal?.aborted) {
+          throw ctx.signal.reason instanceof Error
+            ? ctx.signal.reason
+            : new Error('EXECUTION_CANCELLED: aborted during two-hop detail loop.');
+        }
+        if (enriched.length >= ctx.maxNoticesPerSource) {
+          if (
+            !item.officialPdfUrl &&
+            config.detailUrlPattern.test(item.officialUrl) &&
+            isAllowedOfficialUrl(item.officialUrl, ctx.allowedHostnames)
+          ) {
+            deferredDetailUrls.push(item.officialUrl);
+          }
+          continue;
+        }
 
         const isEligibleDetail =
           !item.officialPdfUrl &&
@@ -235,7 +255,9 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
 
         const detailPrep = await ctx.prepareRequest(item.officialUrl);
         if (!detailPrep.allowed) {
+          const reason = detailPrep.reason || 'robots.txt/policy denial';
           warnings.push(`Skipped detail page due to robots.txt/policy: ${item.officialUrl}`);
+          permanentFailedDetailUrls.push({ url: item.officialUrl, reason });
           enriched.push(item);
           continue;
         }
@@ -248,17 +270,28 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
             warnings.push(
               `Detail page ${item.officialUrl} stopped due to ${detailRes.blockedReason}.`
             );
+            permanentFailedDetailUrls.push({ url: item.officialUrl, reason: detailRes.blockedReason });
             enriched.push(item);
             continue;
           }
           if (detailRes.status >= 400) {
             warnings.push(`Detail page ${item.officialUrl} returned HTTP ${detailRes.status}.`);
+            if (isTransientDetailStatus(detailRes.status)) {
+              transientFailedDetailUrls.push({ url: item.officialUrl, reason: `HTTP ${detailRes.status}` });
+            } else {
+              permanentFailedDetailUrls.push({ url: item.officialUrl, reason: `HTTP ${detailRes.status}` });
+            }
             enriched.push(item);
             continue;
           }
           const detailCheck = validatePortalHtmlContent(detailRes.body, source);
           if (!detailCheck.ok) {
             warnings.push(`Detail page ${item.officialUrl} failed content check (${detailCheck.issue}).`);
+            if (detailCheck.issue === 'empty_body' || detailCheck.issue === 'http_error') {
+              transientFailedDetailUrls.push({ url: item.officialUrl, reason: String(detailCheck.issue) });
+            } else {
+              permanentFailedDetailUrls.push({ url: item.officialUrl, reason: String(detailCheck.issue) });
+            }
             enriched.push(item);
             continue;
           }
@@ -272,6 +305,7 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
             ? allPdfs.filter(config.detailPdfFilter)
             : allPdfs;
           const detailText = stripSimpleHtml(detailRes.body).slice(0, 4_000);
+          succeededDetailUrls.push(item.officialUrl);
 
           if (qualifyingPdfs.length === 0) {
             if (allPdfs.length > 0) {
@@ -311,9 +345,23 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
             }
           }
         } catch (err) {
-          warnings.push(
-            `Detail page fetch failed for ${item.officialUrl}: ${err instanceof Error ? err.message : 'unknown error'}`
+          const msg = err instanceof Error ? err.message : 'unknown error';
+          if (
+            ctx.signal?.aborted ||
+            msg.includes('EXECUTION_CANCELLED') ||
+            msg.includes('EXECUTION_TIMEOUT')
+          ) {
+            throw err;
+          }
+          warnings.push(`Detail page fetch failed for ${item.officialUrl}: ${msg}`);
+          const isPermanent = /blocked|robots\.txt|non-retryable|allowlist|redirect|captcha|auth|certificate|tls|http\s+(?:400|401|403|404|410|418|451)/i.test(
+            msg
           );
+          if (isPermanent) {
+            permanentFailedDetailUrls.push({ url: item.officialUrl, reason: msg.slice(0, 140) });
+          } else {
+            transientFailedDetailUrls.push({ url: item.officialUrl, reason: msg.slice(0, 140) });
+          }
           enriched.push(item);
         }
       }
@@ -329,6 +377,9 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
         warnings,
         detailPagesFetched: detailPagesAttempted,
         ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
+        ...(succeededDetailUrls.length > 0 ? { succeededDetailUrls } : {}),
+        ...(transientFailedDetailUrls.length > 0 ? { transientFailedDetailUrls } : {}),
+        ...(permanentFailedDetailUrls.length > 0 ? { permanentFailedDetailUrls } : {}),
       });
     },
   };

@@ -41,7 +41,11 @@ export const SCANNER_CONFIG = {
     autoPublishAllowed: false as const,
     defaultLockKey: 'daily-discovery',
     defaultLockTtlMs: 600_000, // 10 minutes bounded lease
+    defaultTimeoutSettlementMs: 5_000, // bounded grace wait after timeout before deferring lock release
     maxDeferredUrlsPerSource: 200,
+    maxDeferredUrlRetries: 3,
+    maxTerminalDeferredUrlsPerSource: 50,
+    maxTotalRetryElapsedMs: 60_000, // total elapsed retry budget per URL fetch
     maxBackoffMs: 30_000,
     maxRetryAfterMs: 60_000,
     jitterRatio: 0.25,
@@ -233,6 +237,7 @@ export interface ScanRunRecord {
 export interface ScanExecutionLock {
   lockKey: string;
   ownerId: string;
+  fencingToken: number;
   acquiredAt: string;
   heartbeatAt: string;
   expiresAt: string;
@@ -242,6 +247,7 @@ export interface ScanExecutionLock {
 export interface AcquireLockResult {
   acquired: boolean;
   ownerId?: string;
+  fencingToken?: number;
   lock?: ScanExecutionLock;
   recoveredExpiredLock?: boolean;
   existingOwnerId?: string;
@@ -251,10 +257,33 @@ export interface AcquireLockResult {
 
 export interface ReleaseLockResult {
   released: boolean;
-  reason?: 'not_found' | 'not_owner';
+  reason?: 'not_found' | 'not_owner' | 'fencing_token_mismatch';
 }
 
-export type ScanExecutionStatus = 'success' | 'partial' | 'failed' | 'cancelled';
+export type DeferredUrlEntryStatus = 'queued' | 'failed_terminal';
+
+export interface DeferredUrlEntry {
+  url: string;
+  status: DeferredUrlEntryStatus;
+  retryCount: number;
+  firstSeenAt: string;
+  lastAttemptedAt?: string;
+  lastFailedAt?: string;
+  lastError?: string;
+}
+
+export interface DeferredUrlQueueSaveResult {
+  savedCount: number;
+  truncatedCount: number;
+  terminalCount: number;
+}
+
+export interface ExecutionCooldownState {
+  lastCompletedAtMs: number;
+  lastExecutionId?: string;
+}
+
+export type ScanExecutionStatus = 'running' | 'success' | 'partial' | 'failed' | 'cancelled';
 
 export interface ScanExecutionSummaryRecord {
   executionId: string;
@@ -269,6 +298,7 @@ export interface ScanExecutionSummaryRecord {
   sourcesFailed: number;
   sourcesSkipped: number;
   deferredUrlsCount: number;
+  deferredQueueTruncatedCount?: number;
   newJobs: number;
   verifiedJobs: number;
   pendingJobs: number;
@@ -278,6 +308,11 @@ export interface ScanExecutionSummaryRecord {
   errorCategories: Record<string, number>;
   lastErrorSummary?: string;
   lockOwnerId?: string;
+  fencingToken?: number;
+  lockLost?: boolean;
+  lockReleaseDeferred?: boolean;
+  healthPersistenceFailed?: boolean;
+  summaryPersistenceFailed?: boolean;
   schedulerActive: false;
   autoPublishAllowed: false;
 }
@@ -558,10 +593,30 @@ export interface ScannerRepository {
   /** Optional persistent queue for two-hop detail URLs deferred beyond per-run cap. */
   listDeferredDetailUrls?(sourceId: string): Promise<string[]>;
   saveDeferredDetailUrls?(sourceId: string, urls: string[]): Promise<void>;
-  /** Optional distributed execution lock preventing overlapping daily scan runs. */
+  /** Optional rich queue metadata APIs supporting retry tracking, terminal states, and atomic updates. */
+  listDeferredDetailEntries?(sourceId: string): Promise<DeferredUrlEntry[]>;
+  saveDeferredDetailEntries?(sourceId: string, entries: DeferredUrlEntry[]): Promise<DeferredUrlQueueSaveResult>;
+  updateDeferredDetailEntries?(
+    sourceId: string,
+    updater: (existing: DeferredUrlEntry[]) => DeferredUrlEntry[]
+  ): Promise<DeferredUrlQueueSaveResult>;
+  /** Distributed execution lock preventing overlapping daily scan runs (atomic transactions required). */
   acquireExecutionLock?(lockKey: string, ownerId: string, ttlMs: number, now?: Date): Promise<AcquireLockResult>;
-  renewExecutionLock?(lockKey: string, ownerId: string, ttlMs: number, now?: Date): Promise<boolean>;
-  releaseExecutionLock?(lockKey: string, ownerId: string): Promise<ReleaseLockResult>;
+  renewExecutionLock?(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: Date,
+    expectedFencingToken?: number
+  ): Promise<boolean>;
+  releaseExecutionLock?(
+    lockKey: string,
+    ownerId: string,
+    expectedFencingToken?: number
+  ): Promise<ReleaseLockResult>;
+  /** Optional persistent cross-instance cooldown state (only recorded on success/partial). */
+  getExecutionState?(lockKey: string): Promise<ExecutionCooldownState | null>;
+  recordExecutionCompleted?(lockKey: string, completedAtMs: number, executionId: string): Promise<void>;
   /** Optional execution-level scan history summary persistence (zero PII/secrets). */
   saveExecutionSummary?(record: ScanExecutionSummaryRecord): Promise<void>;
   listExecutionSummaries?(limit?: number): Promise<ScanExecutionSummaryRecord[]>;

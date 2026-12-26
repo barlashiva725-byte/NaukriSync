@@ -19,7 +19,6 @@ import { NotificationsView } from './components/NotificationsView';
 import { SourcesView } from './components/SourcesView';
 import { JobDetailView } from './components/JobDetailView';
 import { AdminView } from './components/AdminView';
-import { JOBS_CATALOG } from './data/jobsData';
 import { createEmptyProfile } from './data/indianStates';
 import {
   createAdminJob,
@@ -39,6 +38,7 @@ import {
   evaluateEligibility,
   getTodayIST,
 } from './utils/eligibility';
+import { filterVerifiedOpenJobs, isVerifiedPublishedJob } from './utils/jobValidation';
 import { computeProfileCompletion } from './utils/validation';
 import type {
   ActiveRoute,
@@ -88,6 +88,7 @@ function AuthenticatedWorkspace() {
   const [previousRoute, setPreviousRoute] = useState<ActiveRoute>('dashboard');
   const [loadingData, setLoadingData] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [jobsLoadError, setJobsLoadError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [profile, setProfile] = useState<StudentProfile | null>(null);
   const [firestoreJobs, setFirestoreJobs] = useState<JobNotification[]>([]);
@@ -117,23 +118,35 @@ function AuthenticatedWorkspace() {
     const loadAll = async () => {
       setLoadingData(true);
       setSyncError(null);
+      setJobsLoadError(null);
       try {
         const fetchedProfile = await ensureUserProfile(uid, userDisplayName, userEmail);
-        const [tracked, notifStates, published] = await Promise.all([
+        const [tracked, notifStates] = await Promise.all([
           fetchTrackedJobs(uid),
           fetchNotificationStates(uid),
-          fetchPublishedJobs(),
         ]);
+
+        let published: JobNotification[] = [];
+        let publishedError: string | null = null;
+        try {
+          published = await fetchPublishedJobs();
+        } catch (err) {
+          publishedError = extractErrorMessage(err);
+        }
 
         if (!cancelled) {
           setProfile(fetchedProfile);
           setTrackedMap(tracked);
           setReadMap(notifStates);
           setFirestoreJobs(published);
+          setJobsLoadError(publishedError);
+          if (publishedError) setSyncError(publishedError);
         }
       } catch (error) {
         if (!cancelled) {
-          setSyncError(extractErrorMessage(error));
+          const msg = extractErrorMessage(error);
+          setSyncError(msg);
+          setJobsLoadError(msg);
         }
       } finally {
         if (!cancelled) setLoadingData(false);
@@ -152,7 +165,8 @@ function AuthenticatedWorkspace() {
     try {
       const list = await fetchAllJobsForAdmin();
       setAdminJobs(list);
-      setFirestoreJobs(list.filter((j) => j.isPublished));
+      setFirestoreJobs(list.filter(isVerifiedPublishedJob));
+      setJobsLoadError(null);
     } catch (error) {
       showToast(extractErrorMessage(error));
     } finally {
@@ -168,23 +182,26 @@ function AuthenticatedWorkspace() {
     }
   }, [isAdmin, adminChecked, loadAdminJobs]);
 
-  // Merge published Firestore `/jobs` ahead of bundled reference catalog (by id)
-  const catalogJobs = useMemo(() => {
-    if (firestoreJobs.length === 0) return JOBS_CATALOG;
-    const byId = new Map<string, JobNotification>();
-    for (const j of JOBS_CATALOG) byId.set(j.id, j);
-    for (const j of firestoreJobs) byId.set(j.id, j);
-    return Array.from(byId.values());
-  }, [firestoreJobs]);
+  // Published verified official records (including closed ones) for user's saved tracker history
+  const verifiedPublishedJobs = useMemo(
+    () => firestoreJobs.filter(isVerifiedPublishedJob),
+    [firestoreJobs]
+  );
 
-  // When an admin previews an unpublished draft, resolve it from adminJobs too
+  // Strictly active, published, genuinely verified official notifications only — never sample/demo fallbacks
+  const catalogJobs = useMemo(
+    () => filterVerifiedOpenJobs(firestoreJobs),
+    [firestoreJobs]
+  );
+
+  // When an admin previews an unpublished/pending/sample record from AdminView, resolve it from adminJobs
   const allResolvableJobs = useMemo(() => {
-    if (!isAdmin || adminJobs.length === 0) return catalogJobs;
+    if (!isAdmin || adminJobs.length === 0) return verifiedPublishedJobs;
     const byId = new Map<string, JobNotification>();
-    for (const j of catalogJobs) byId.set(j.id, j);
+    for (const j of verifiedPublishedJobs) byId.set(j.id, j);
     for (const j of adminJobs) byId.set(j.id, j);
     return Array.from(byId.values());
-  }, [catalogJobs, adminJobs, isAdmin]);
+  }, [verifiedPublishedJobs, adminJobs, isAdmin]);
 
   const effectiveProfile = useMemo(
     () => profile ?? createEmptyProfile(userDisplayName, userEmail),
@@ -528,6 +545,8 @@ function AuthenticatedWorkspace() {
           jobs={catalogJobs}
           resultsMap={resultsMap}
           trackedMap={trackedMap}
+          jobsLoadError={jobsLoadError}
+          onRetrySync={() => setReloadNonce((n) => n + 1)}
           onSelectJob={(jobId) => handleOpenJob(jobId, 'dashboard')}
           onToggleSave={handleToggleSave}
           onNavigate={setActiveRoute}
@@ -536,7 +555,7 @@ function AuthenticatedWorkspace() {
 
       {activeRoute === 'tracker' && (
         <TrackerView
-          jobs={catalogJobs}
+          jobs={verifiedPublishedJobs}
           resultsMap={resultsMap}
           trackedMap={trackedMap}
           onSelectJob={(jobId) => handleOpenJob(jobId, 'tracker')}

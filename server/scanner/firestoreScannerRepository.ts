@@ -25,6 +25,9 @@ import {
   type AcquireLockResult,
   type AmendmentRecord,
   type DailyUserAlert,
+  type DeferredUrlEntry,
+  type DeferredUrlQueueSaveResult,
+  type ExecutionCooldownState,
   type OriginalJobSnapshot,
   type RegisteredUserRecord,
   type ReleaseLockResult,
@@ -668,61 +671,208 @@ export class FirestoreScannerRepository implements ScannerRepository {
     return cleaned;
   }
 
-  // --- C1: Durable FIFO Deferred Detail URL Queue ---
+  // --- C1: Durable FIFO Deferred Detail URL Queue (Atomic Transaction + Retry/Terminal Metadata) ---
 
-  async listDeferredDetailUrls(sourceId: string): Promise<string[]> {
+  private normalizeDeferredEntries(
+    rawEntries: readonly DeferredUrlEntry[],
+    nowIso: string
+  ): {
+    queued: DeferredUrlEntry[];
+    terminal: DeferredUrlEntry[];
+    truncatedCount: number;
+  } {
+    const maxQueued = SCANNER_CONFIG.automation.maxDeferredUrlsPerSource;
+    const maxTerminal = SCANNER_CONFIG.automation.maxTerminalDeferredUrlsPerSource;
+    const seenQueued = new Set<string>();
+    const seenTerminal = new Set<string>();
+    const queued: DeferredUrlEntry[] = [];
+    const terminal: DeferredUrlEntry[] = [];
+    let truncatedCount = 0;
+
+    for (const item of rawEntries) {
+      if (!item || typeof item.url !== 'string') continue;
+      const url = item.url.trim();
+      if (!url) continue;
+      const key = url.toLowerCase().replace(/\/+$/, '');
+      const status = item.status === 'failed_terminal' ? 'failed_terminal' : 'queued';
+      const entry: DeferredUrlEntry = {
+        url,
+        status,
+        retryCount: Number.isFinite(item.retryCount) && item.retryCount >= 0 ? Math.floor(item.retryCount) : 0,
+        firstSeenAt: typeof item.firstSeenAt === 'string' && item.firstSeenAt ? item.firstSeenAt : nowIso,
+        ...(item.lastAttemptedAt ? { lastAttemptedAt: item.lastAttemptedAt } : {}),
+        ...(item.lastFailedAt ? { lastFailedAt: item.lastFailedAt } : {}),
+        ...(item.lastError ? { lastError: redactSensitiveText(item.lastError, 160) } : {}),
+      };
+      if (status === 'failed_terminal') {
+        if (seenTerminal.has(key)) continue;
+        seenTerminal.add(key);
+        terminal.push(entry);
+      } else {
+        if (seenQueued.has(key)) continue;
+        seenQueued.add(key);
+        if (queued.length >= maxQueued) {
+          truncatedCount++;
+        } else {
+          queued.push(entry);
+        }
+      }
+    }
+
+    const boundedTerminal =
+      terminal.length > maxTerminal ? terminal.slice(terminal.length - maxTerminal) : terminal;
+    return { queued, terminal: boundedTerminal, truncatedCount };
+  }
+
+  private parseStoredDeferredEntries(data: Record<string, unknown> | undefined, fallbackIso: string): DeferredUrlEntry[] {
+    if (!data) return [];
+    if (Array.isArray(data.entries)) {
+      const out: DeferredUrlEntry[] = [];
+      for (const raw of data.entries) {
+        if (!raw || typeof raw !== 'object') continue;
+        const obj = raw as Record<string, unknown>;
+        if (typeof obj.url !== 'string' || !obj.url.trim()) continue;
+        out.push({
+          url: obj.url.trim(),
+          status: obj.status === 'failed_terminal' ? 'failed_terminal' : 'queued',
+          retryCount: typeof obj.retryCount === 'number' && Number.isFinite(obj.retryCount) ? Math.max(0, Math.floor(obj.retryCount)) : 0,
+          firstSeenAt: typeof obj.firstSeenAt === 'string' && obj.firstSeenAt ? obj.firstSeenAt : fallbackIso,
+          ...(typeof obj.lastAttemptedAt === 'string' ? { lastAttemptedAt: obj.lastAttemptedAt } : {}),
+          ...(typeof obj.lastFailedAt === 'string' ? { lastFailedAt: obj.lastFailedAt } : {}),
+          ...(typeof obj.lastError === 'string' ? { lastError: obj.lastError } : {}),
+        });
+      }
+      return out;
+    }
+    if (Array.isArray(data.urls)) {
+      return data.urls
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((url) => ({
+          url: url.trim(),
+          status: 'queued' as const,
+          retryCount: 0,
+          firstSeenAt: fallbackIso,
+        }));
+    }
+    return [];
+  }
+
+  async listDeferredDetailEntries(sourceId: string): Promise<DeferredUrlEntry[]> {
     const docId = this.sanitizeDocId(sourceId, 'src');
     const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
     const snap = await this.withRetry(() => ref.get());
     if (!snap.exists) return [];
-    const rawUrls = snap.data()?.urls;
-    if (!Array.isArray(rawUrls)) return [];
-    const seen = new Set<string>();
-    const ordered: string[] = [];
-    for (const item of rawUrls) {
-      if (typeof item !== 'string') continue;
-      const trimmed = item.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      ordered.push(trimmed);
-      if (ordered.length >= SCANNER_CONFIG.automation.maxDeferredUrlsPerSource) break;
-    }
-    return ordered;
+    const nowIso = this.timestamps.now().toDate().toISOString();
+    const parsed = this.parseStoredDeferredEntries(snap.data(), nowIso);
+    const normalized = this.normalizeDeferredEntries(parsed, nowIso);
+    return [...normalized.queued, ...normalized.terminal];
   }
 
-  async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
+  async listDeferredDetailUrls(sourceId: string): Promise<string[]> {
+    const entries = await this.listDeferredDetailEntries(sourceId);
+    return entries.filter((e) => e.status === 'queued').map((e) => e.url);
+  }
+
+  async saveDeferredDetailEntries(
+    sourceId: string,
+    entries: DeferredUrlEntry[]
+  ): Promise<DeferredUrlQueueSaveResult> {
     const docId = this.sanitizeDocId(sourceId, 'src');
     const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
-    const seen = new Set<string>();
-    const fifoUnique: string[] = [];
-    for (const item of urls) {
-      if (typeof item !== 'string') continue;
-      const trimmed = item.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      fifoUnique.push(trimmed);
-      if (fifoUnique.length >= SCANNER_CONFIG.automation.maxDeferredUrlsPerSource) break;
-    }
+    const nowTs = this.timestamps.now();
+    const nowIso = nowTs.toDate().toISOString();
+    const normalized = this.normalizeDeferredEntries(entries, nowIso);
+    const urls = normalized.queued.map((e) => e.url);
     await this.withRetry(() =>
       ref.set(
         {
           sourceId: sourceId.slice(0, 120),
-          urls: fifoUnique,
-          count: fifoUnique.length,
-          updatedAt: this.timestamps.now(),
+          urls,
+          entries: [...normalized.queued, ...normalized.terminal],
+          count: urls.length,
+          terminalCount: normalized.terminal.length,
+          truncatedCount: normalized.truncatedCount,
+          updatedAt: nowTs,
         },
         { merge: false }
       )
     );
+    return {
+      savedCount: urls.length,
+      truncatedCount: normalized.truncatedCount,
+      terminalCount: normalized.terminal.length,
+    };
   }
 
-  // --- C2: Distributed Execution Lock (Atomic Transaction + Safe Fallback) ---
+  async updateDeferredDetailEntries(
+    sourceId: string,
+    updater: (existing: DeferredUrlEntry[]) => DeferredUrlEntry[]
+  ): Promise<DeferredUrlQueueSaveResult> {
+    if (typeof this.db.runTransaction !== 'function') {
+      throw new Error(
+        'LOCK_UNAVAILABLE: Atomic Firestore runTransaction is required for concurrent deferred URL queue updates.'
+      );
+    }
+    const docId = this.sanitizeDocId(sourceId, 'src');
+    const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
+    return this.withRetry(() =>
+      this.db.runTransaction!(async (tx) => {
+        const snap = await tx.get(ref);
+        const nowTs = this.timestamps.now();
+        const nowIso = nowTs.toDate().toISOString();
+        const existing = snap.exists ? this.parseStoredDeferredEntries(snap.data(), nowIso) : [];
+        const updated = updater(existing);
+        const normalized = this.normalizeDeferredEntries(updated, nowIso);
+        const urls = normalized.queued.map((e) => e.url);
+        tx.set(
+          ref,
+          {
+            sourceId: sourceId.slice(0, 120),
+            urls,
+            entries: [...normalized.queued, ...normalized.terminal],
+            count: urls.length,
+            terminalCount: normalized.terminal.length,
+            truncatedCount: normalized.truncatedCount,
+            updatedAt: nowTs,
+          },
+          { merge: false }
+        );
+        return {
+          savedCount: urls.length,
+          truncatedCount: normalized.truncatedCount,
+          terminalCount: normalized.terminal.length,
+        };
+      })
+    );
+  }
+
+  async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
+    const nowIso = this.timestamps.now().toDate().toISOString();
+    const entries: DeferredUrlEntry[] = urls.map((url) => ({
+      url,
+      status: 'queued',
+      retryCount: 0,
+      firstSeenAt: nowIso,
+    }));
+    await this.saveDeferredDetailEntries(sourceId, entries);
+  }
+
+  // --- C2: Distributed Execution Lock (Strictly Atomic Transactions — Fail Closed) ---
 
   private normalizeLockTtlMs(ttlMs: number): number {
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
       return SCANNER_CONFIG.automation.defaultLockTtlMs;
     }
     return Math.min(Math.max(Math.round(ttlMs), 1_000), 3_600_000);
+  }
+
+  private assertTransactionalClient(): NonNullable<FirestoreLikeClient['runTransaction']> {
+    if (typeof this.db.runTransaction !== 'function') {
+      throw new Error(
+        'LOCK_UNAVAILABLE: Firestore client lacks atomic runTransaction support; failing closed.'
+      );
+    }
+    return this.db.runTransaction.bind(this.db);
   }
 
   private parseStoredLock(data: Record<string, unknown> | undefined): ScanExecutionLock | null {
@@ -734,9 +884,14 @@ export class FirestoreScannerRepository implements ScannerRepository {
         ? Date.parse(data.expiresAt)
         : 0;
     if (!Number.isFinite(expiresAtMs)) return null;
+    const fencingToken =
+      typeof data.fencingToken === 'number' && Number.isFinite(data.fencingToken) && data.fencingToken >= 1
+        ? Math.floor(data.fencingToken)
+        : 0;
     return {
       lockKey: typeof data.lockKey === 'string' ? data.lockKey : '',
       ownerId: data.ownerId,
+      fencingToken,
       acquiredAt: typeof data.acquiredAt === 'string' ? data.acquiredAt : timestampToIso(data.acquiredAt),
       heartbeatAt: typeof data.heartbeatAt === 'string' ? data.heartbeatAt : timestampToIso(data.heartbeatAt),
       expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : new Date(expiresAtMs).toISOString(),
@@ -750,6 +905,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
     ttlMs: number,
     now?: Date
   ): Promise<AcquireLockResult> {
+    const runTx = this.assertTransactionalClient();
     const safeOwner = ownerId.trim().slice(0, 160);
     if (!safeOwner) {
       return { acquired: false, reason: 'error' };
@@ -763,85 +919,72 @@ export class FirestoreScannerRepository implements ScannerRepository {
     const expiresAtIso = new Date(expiresAtMs).toISOString();
     const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
 
-    const buildLockDoc = (acquiredAtIso: string): ScanExecutionLock => ({
+    const buildLockDoc = (acquiredAtIso: string, fencingToken: number): ScanExecutionLock => ({
       lockKey: safeKey,
       ownerId: safeOwner,
+      fencingToken,
       acquiredAt: acquiredAtIso,
       heartbeatAt: nowIso,
       expiresAt: expiresAtIso,
       expiresAtMs,
     });
 
-    if (typeof this.db.runTransaction === 'function') {
-      return this.withRetry(() =>
-        this.db.runTransaction!(async (tx) => {
-          const snap = await tx.get(lockRef);
-          if (!snap.exists) {
-            const lock = buildLockDoc(nowIso);
-            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
-            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
-          }
-          const existing = this.parseStoredLock(snap.data());
-          if (!existing || existing.expiresAtMs <= nowMs) {
-            const lock = buildLockDoc(nowIso);
-            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
-            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: Boolean(existing) };
-          }
-          if (existing.ownerId === safeOwner) {
-            const lock = buildLockDoc(existing.acquiredAt || nowIso);
-            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
-            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
-          }
+    return this.withRetry(() =>
+      runTx(async (tx) => {
+        const snap = await tx.get(lockRef);
+        if (!snap.exists) {
+          const lock = buildLockDoc(nowIso, 1);
+          tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
           return {
-            acquired: false,
-            reason: 'already_held' as const,
-            existingOwnerId: existing.ownerId,
-            existingExpiresAt: existing.expiresAt,
+            acquired: true,
+            ownerId: safeOwner,
+            fencingToken: lock.fencingToken,
+            lock,
+            recoveredExpiredLock: false,
           };
-        })
-      );
-    }
-
-    // Fallback when Firestore client lacks runTransaction (e.g. minimal mock clients)
-    try {
-      const lock = buildLockDoc(nowIso);
-      await this.withRetry(() =>
-        lockRef.create({ ...lock, updatedAt: this.timestamps.fromDate(nowDate) })
-      );
-      return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
-    } catch (err) {
-      if (!isAlreadyExistsError(err)) throw err;
-    }
-
-    const existingSnap = await this.withRetry(() => lockRef.get());
-    const existing = this.parseStoredLock(existingSnap.data());
-    if (existing && existing.expiresAtMs > nowMs && existing.ownerId !== safeOwner) {
-      return {
-        acquired: false,
-        reason: 'already_held',
-        existingOwnerId: existing.ownerId,
-        existingExpiresAt: existing.expiresAt,
-      };
-    }
-
-    const lock = buildLockDoc(existing?.ownerId === safeOwner ? existing.acquiredAt || nowIso : nowIso);
-    await this.withRetry(() =>
-      lockRef.set({ ...lock, updatedAt: this.timestamps.fromDate(nowDate) })
+        }
+        const existing = this.parseStoredLock(snap.data());
+        if (!existing || existing.expiresAtMs <= nowMs) {
+          const nextFence = (existing?.fencingToken ?? 0) + 1;
+          const lock = buildLockDoc(nowIso, nextFence);
+          tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
+          return {
+            acquired: true,
+            ownerId: safeOwner,
+            fencingToken: lock.fencingToken,
+            lock,
+            recoveredExpiredLock: Boolean(existing),
+          };
+        }
+        if (existing.ownerId === safeOwner) {
+          const lock = buildLockDoc(existing.acquiredAt || nowIso, existing.fencingToken || 1);
+          tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
+          return {
+            acquired: true,
+            ownerId: safeOwner,
+            fencingToken: lock.fencingToken,
+            lock,
+            recoveredExpiredLock: false,
+          };
+        }
+        return {
+          acquired: false,
+          reason: 'already_held' as const,
+          existingOwnerId: existing.ownerId,
+          existingExpiresAt: existing.expiresAt,
+        };
+      })
     );
-    return {
-      acquired: true,
-      ownerId: safeOwner,
-      lock,
-      recoveredExpiredLock: Boolean(existing && existing.ownerId !== safeOwner),
-    };
   }
 
   async renewExecutionLock(
     lockKey: string,
     ownerId: string,
     ttlMs: number,
-    now?: Date
+    now?: Date,
+    expectedFencingToken?: number
   ): Promise<boolean> {
+    const runTx = this.assertTransactionalClient();
     const safeOwner = ownerId.trim().slice(0, 160);
     if (!safeOwner) return false;
     const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
@@ -853,69 +996,99 @@ export class FirestoreScannerRepository implements ScannerRepository {
     const expiresAtIso = new Date(expiresAtMs).toISOString();
     const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
 
-    if (typeof this.db.runTransaction === 'function') {
-      return this.withRetry(() =>
-        this.db.runTransaction!(async (tx) => {
-          const snap = await tx.get(lockRef);
-          if (!snap.exists) return false;
-          const existing = this.parseStoredLock(snap.data());
-          if (!existing || existing.ownerId !== safeOwner) return false;
-          tx.set(lockRef, {
-            ...existing,
-            heartbeatAt: nowIso,
-            expiresAt: expiresAtIso,
-            expiresAtMs,
-            updatedAt: this.timestamps.fromDate(nowDate),
-          });
-          return true;
-        })
-      );
-    }
-
-    const snap = await this.withRetry(() => lockRef.get());
-    if (!snap.exists) return false;
-    const existing = this.parseStoredLock(snap.data());
-    if (!existing || existing.ownerId !== safeOwner) return false;
-    await this.withRetry(() =>
-      lockRef.set({
-        ...existing,
-        heartbeatAt: nowIso,
-        expiresAt: expiresAtIso,
-        expiresAtMs,
-        updatedAt: this.timestamps.fromDate(nowDate),
+    return this.withRetry(() =>
+      runTx(async (tx) => {
+        const snap = await tx.get(lockRef);
+        if (!snap.exists) return false;
+        const existing = this.parseStoredLock(snap.data());
+        if (!existing || existing.ownerId !== safeOwner) return false;
+        // Expired leases cannot be resurrected silently — force fresh acquisition
+        if (existing.expiresAtMs <= nowMs) return false;
+        if (expectedFencingToken !== undefined && existing.fencingToken !== expectedFencingToken) {
+          return false;
+        }
+        tx.set(lockRef, {
+          ...existing,
+          heartbeatAt: nowIso,
+          expiresAt: expiresAtIso,
+          expiresAtMs,
+          updatedAt: this.timestamps.fromDate(nowDate),
+        });
+        return true;
       })
     );
-    return true;
   }
 
-  async releaseExecutionLock(lockKey: string, ownerId: string): Promise<ReleaseLockResult> {
+  async releaseExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    expectedFencingToken?: number
+  ): Promise<ReleaseLockResult> {
+    const runTx = this.assertTransactionalClient();
     const safeOwner = ownerId.trim().slice(0, 160);
     const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
     const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
 
-    if (typeof this.db.runTransaction === 'function') {
-      return this.withRetry(() =>
-        this.db.runTransaction!(async (tx) => {
-          const snap = await tx.get(lockRef);
-          if (!snap.exists) return { released: false, reason: 'not_found' as const };
-          const existing = this.parseStoredLock(snap.data());
-          if (!existing || existing.ownerId !== safeOwner) {
-            return { released: false, reason: 'not_owner' as const };
-          }
-          tx.delete(lockRef);
-          return { released: true };
-        })
-      );
-    }
+    return this.withRetry(() =>
+      runTx(async (tx) => {
+        const snap = await tx.get(lockRef);
+        if (!snap.exists) return { released: false, reason: 'not_found' as const };
+        const existing = this.parseStoredLock(snap.data());
+        if (!existing || existing.ownerId !== safeOwner) {
+          return { released: false, reason: 'not_owner' as const };
+        }
+        if (expectedFencingToken !== undefined && existing.fencingToken !== expectedFencingToken) {
+          return { released: false, reason: 'fencing_token_mismatch' as const };
+        }
+        tx.delete(lockRef);
+        return { released: true };
+      })
+    );
+  }
 
-    const snap = await this.withRetry(() => lockRef.get());
-    if (!snap.exists) return { released: false, reason: 'not_found' };
-    const existing = this.parseStoredLock(snap.data());
-    if (!existing || existing.ownerId !== safeOwner) {
-      return { released: false, reason: 'not_owner' };
-    }
-    await this.withRetry(() => lockRef.delete());
-    return { released: true };
+  // --- C3: Persistent Cross-Instance Cooldown State (Success/Partial Only) ---
+
+  async getExecutionState(lockKey: string): Promise<ExecutionCooldownState | null> {
+    const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const stateRef = this.db.collection(this.cols.scanExecutionLocks).doc(`__cooldown_${safeKey}`);
+    const snap = await this.withRetry(() => stateRef.get());
+    if (!snap.exists) return null;
+    const data = snap.data();
+    const lastCompletedAtMs =
+      data && typeof data.lastCompletedAtMs === 'number' && Number.isFinite(data.lastCompletedAtMs)
+        ? data.lastCompletedAtMs
+        : 0;
+    if (lastCompletedAtMs <= 0) return null;
+    return {
+      lastCompletedAtMs,
+      ...(typeof data?.lastExecutionId === 'string' ? { lastExecutionId: data.lastExecutionId } : {}),
+    };
+  }
+
+  async recordExecutionCompleted(
+    lockKey: string,
+    completedAtMs: number,
+    executionId: string
+  ): Promise<void> {
+    const runTx = this.assertTransactionalClient();
+    const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const stateRef = this.db.collection(this.cols.scanExecutionLocks).doc(`__cooldown_${safeKey}`);
+    await this.withRetry(() =>
+      runTx(async (tx) => {
+        const snap = await tx.get(stateRef);
+        const existingMs =
+          snap.exists && typeof snap.data()?.lastCompletedAtMs === 'number'
+            ? (snap.data()!.lastCompletedAtMs as number)
+            : 0;
+        if (completedAtMs < existingMs) return;
+        tx.set(stateRef, {
+          lockKey: safeKey,
+          lastCompletedAtMs: Math.floor(completedAtMs),
+          lastExecutionId: executionId.slice(0, 128),
+          updatedAt: this.timestamps.now(),
+        });
+      })
+    );
   }
 
   // --- C4: Execution-Level Scan History Summaries (Zero PII/Secrets) ---
@@ -943,6 +1116,9 @@ export class FirestoreScannerRepository implements ScannerRepository {
       sourcesFailed: Math.max(0, Math.floor(record.sourcesFailed)),
       sourcesSkipped: Math.max(0, Math.floor(record.sourcesSkipped)),
       deferredUrlsCount: Math.max(0, Math.floor(record.deferredUrlsCount)),
+      ...(typeof record.deferredQueueTruncatedCount === 'number' && record.deferredQueueTruncatedCount > 0
+        ? { deferredQueueTruncatedCount: Math.floor(record.deferredQueueTruncatedCount) }
+        : {}),
       newJobs: Math.max(0, Math.floor(record.newJobs)),
       verifiedJobs: Math.max(0, Math.floor(record.verifiedJobs)),
       pendingJobs: Math.max(0, Math.floor(record.pendingJobs)),
@@ -954,6 +1130,13 @@ export class FirestoreScannerRepository implements ScannerRepository {
         ? { lastErrorSummary: redactSensitiveText(record.lastErrorSummary, 240) }
         : {}),
       ...(record.lockOwnerId ? { lockOwnerId: record.lockOwnerId.slice(0, 160) } : {}),
+      ...(typeof record.fencingToken === 'number' && record.fencingToken >= 1
+        ? { fencingToken: Math.floor(record.fencingToken) }
+        : {}),
+      ...(record.lockLost ? { lockLost: true } : {}),
+      ...(record.lockReleaseDeferred ? { lockReleaseDeferred: true } : {}),
+      ...(record.healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
+      ...(record.summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
       schedulerActive: false,
       autoPublishAllowed: false,
       recordedAt: this.timestamps.now(),

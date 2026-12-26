@@ -188,7 +188,7 @@ test('ThemeContext migrates legacy key and respects prefers-color-scheme', () =>
 
 test('Firestore connectivity configuration is preserved', () => {
   const firebaseSrc = read('src/lib/firebase.ts');
-  assert.match(firebaseSrc, /experimentalAutoDetectLongPolling:\s*true/);
+  assert.match(firebaseSrc, /experimentalForceLongPolling:\s*true/);
   assert.match(firebaseSrc, /ignoreUndefinedProperties:\s*true/);
 });
 

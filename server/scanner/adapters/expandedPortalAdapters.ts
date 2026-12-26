@@ -607,17 +607,56 @@ export const sebiAdapter: SourceAdapter = {
     const detailCap = Math.max(0, Math.min(ctx.maxDetailPagesPerRun, 6));
     let detailPagesFetched = 0;
     const deferredDetailUrls: string[] = [];
+    const deferredSeen = new Set<string>();
+    const enqueueDeferred = (url: string) => {
+      const k = url.trim().toLowerCase().replace(/\/+$/, '');
+      if (k && !deferredSeen.has(k)) {
+        deferredSeen.add(k);
+        deferredDetailUrls.push(url);
+      }
+    };
+    const succeededDetailUrls: string[] = [];
+    const transientFailedDetailUrls: Array<{ url: string; reason: string }> = [];
+    const permanentFailedDetailUrls: Array<{ url: string; reason: string }> = [];
     const items: RawFeedItem[] = [];
 
-    for (const row of rows) {
-      if (items.length >= ctx.maxNoticesPerSource) break;
-      if (detailPagesFetched >= detailCap) {
-        deferredDetailUrls.push(row.detailUrl);
+    // Prioritize resumed deferred detail URLs in exact FIFO queue order
+    const resumeRank = new Map<string, number>();
+    (ctx.resumeDeferredUrls ?? []).forEach((u, idx) => {
+      const k = u.trim().toLowerCase().replace(/\/+$/, '');
+      if (k && !resumeRank.has(k)) resumeRank.set(k, idx);
+    });
+    const orderedRows =
+      resumeRank.size === 0
+        ? rows
+        : [
+            ...rows
+              .filter((r) => resumeRank.has(r.detailUrl.trim().toLowerCase().replace(/\/+$/, '')))
+              .sort(
+                (a, b) =>
+                  (resumeRank.get(a.detailUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER) -
+                  (resumeRank.get(b.detailUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER)
+              ),
+            ...rows.filter((r) => !resumeRank.has(r.detailUrl.trim().toLowerCase().replace(/\/+$/, ''))),
+          ];
+
+    const isTransientStatus = (status: number) =>
+      status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
+    for (const row of orderedRows) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error
+          ? ctx.signal.reason
+          : new Error('EXECUTION_CANCELLED: aborted during SEBI detail loop.');
+      }
+      if (items.length >= ctx.maxNoticesPerSource || detailPagesFetched >= detailCap) {
+        enqueueDeferred(row.detailUrl);
         continue;
       }
       const dPrep = await ctx.prepareRequest(row.detailUrl);
       if (!dPrep.allowed) {
         warnings.push(`Skipped SEBI detail page due to robots.txt/policy: ${row.detailUrl}`);
+        permanentFailedDetailUrls.push({ url: row.detailUrl, reason: dPrep.reason || 'robots.txt/policy denial' });
         continue;
       }
       detailPagesFetched++;
@@ -625,14 +664,21 @@ export const sebiAdapter: SourceAdapter = {
         const dRes = await ctx.fetchText(row.detailUrl);
         if (dRes.blockedReason) {
           warnings.push(`SEBI detail page ${row.detailUrl} stopped due to ${dRes.blockedReason}.`);
+          permanentFailedDetailUrls.push({ url: row.detailUrl, reason: dRes.blockedReason });
           continue;
         }
         if (dRes.status >= 400) {
           warnings.push(`SEBI detail page ${row.detailUrl} returned HTTP ${dRes.status}.`);
+          if (isTransientStatus(dRes.status)) {
+            transientFailedDetailUrls.push({ url: row.detailUrl, reason: `HTTP ${dRes.status}` });
+          } else {
+            permanentFailedDetailUrls.push({ url: row.detailUrl, reason: `HTTP ${dRes.status}` });
+          }
           continue;
         }
         const pdfUrls = extractSebiDetailPdfUrls(dRes.body, dRes.url || row.detailUrl, ctx.allowedHostnames);
         const detailText = stripTags(dRes.body).slice(0, 3_000);
+        succeededDetailUrls.push(row.detailUrl);
         if (pdfUrls.length === 0) {
           items.push({
             sourceId: 'cand-sebi',
@@ -660,9 +706,23 @@ export const sebiAdapter: SourceAdapter = {
           });
         }
       } catch (err) {
-        warnings.push(
-          `SEBI detail fetch failed for ${row.detailUrl}: ${err instanceof Error ? err.message : 'unknown error'}`
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        if (
+          ctx.signal?.aborted ||
+          msg.includes('EXECUTION_CANCELLED') ||
+          msg.includes('EXECUTION_TIMEOUT')
+        ) {
+          throw err;
+        }
+        warnings.push(`SEBI detail fetch failed for ${row.detailUrl}: ${msg}`);
+        const isPermanent = /blocked|robots\.txt|non-retryable|allowlist|redirect|captcha|auth|certificate|tls|http\s+(?:400|401|403|404|410|418|451)/i.test(
+          msg
         );
+        if (isPermanent) {
+          permanentFailedDetailUrls.push({ url: row.detailUrl, reason: msg.slice(0, 140) });
+        } else {
+          transientFailedDetailUrls.push({ url: row.detailUrl, reason: msg.slice(0, 140) });
+        }
       }
     }
 
@@ -675,6 +735,9 @@ export const sebiAdapter: SourceAdapter = {
       warnings,
       detailPagesFetched,
       ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
+      ...(succeededDetailUrls.length > 0 ? { succeededDetailUrls } : {}),
+      ...(transientFailedDetailUrls.length > 0 ? { transientFailedDetailUrls } : {}),
+      ...(permanentFailedDetailUrls.length > 0 ? { permanentFailedDetailUrls } : {}),
     });
   },
 };
@@ -1101,7 +1164,18 @@ export const ongcAdapter: SourceAdapter = {
             ...entries.filter((e) => e.isDirectPdf || !resumeRank.has(e.targetUrl.trim().toLowerCase())),
           ];
 
+    const succeededDetailUrls: string[] = [];
+    const transientFailedDetailUrls: Array<{ url: string; reason: string }> = [];
+    const permanentFailedDetailUrls: Array<{ url: string; reason: string }> = [];
+    const isTransientStatus = (status: number) =>
+      status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+
     for (const entry of orderedEntries) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error
+          ? ctx.signal.reason
+          : new Error('EXECUTION_CANCELLED: aborted during ONGC detail loop.');
+      }
       if (entry.isDirectPdf) {
         if (items.length >= ctx.maxNoticesPerSource) continue;
         items.push({
@@ -1126,6 +1200,7 @@ export const ongcAdapter: SourceAdapter = {
       const dPrep = await ctx.prepareRequest(entry.targetUrl);
       if (!dPrep.allowed) {
         warnings.push(`Skipped ONGC detail page due to robots.txt/policy: ${entry.targetUrl}`);
+        permanentFailedDetailUrls.push({ url: entry.targetUrl, reason: dPrep.reason || 'robots.txt/policy denial' });
         continue;
       }
       detailPagesFetched++;
@@ -1133,10 +1208,16 @@ export const ongcAdapter: SourceAdapter = {
         const dRes = await ctx.fetchText(entry.targetUrl);
         if (dRes.blockedReason) {
           warnings.push(`ONGC detail page ${entry.targetUrl} stopped due to ${dRes.blockedReason}.`);
+          permanentFailedDetailUrls.push({ url: entry.targetUrl, reason: dRes.blockedReason });
           continue;
         }
         if (dRes.status >= 400) {
           warnings.push(`ONGC detail page ${entry.targetUrl} returned HTTP ${dRes.status}.`);
+          if (isTransientStatus(dRes.status)) {
+            transientFailedDetailUrls.push({ url: entry.targetUrl, reason: `HTTP ${dRes.status}` });
+          } else {
+            permanentFailedDetailUrls.push({ url: entry.targetUrl, reason: `HTTP ${dRes.status}` });
+          }
           continue;
         }
         const pdfUrls = extractOngcDetailPdfUrls(
@@ -1145,6 +1226,7 @@ export const ongcAdapter: SourceAdapter = {
           ctx.allowedHostnames
         );
         const detailText = stripTags(dRes.body).slice(0, 3_000);
+        succeededDetailUrls.push(entry.targetUrl);
         if (pdfUrls.length === 0) {
           items.push({
             sourceId: 'cand-ongc',
@@ -1174,9 +1256,23 @@ export const ongcAdapter: SourceAdapter = {
           });
         }
       } catch (err) {
-        warnings.push(
-          `ONGC detail fetch failed for ${entry.targetUrl}: ${err instanceof Error ? err.message : 'unknown error'}`
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        if (
+          ctx.signal?.aborted ||
+          msg.includes('EXECUTION_CANCELLED') ||
+          msg.includes('EXECUTION_TIMEOUT')
+        ) {
+          throw err;
+        }
+        warnings.push(`ONGC detail fetch failed for ${entry.targetUrl}: ${msg}`);
+        const isPermanent = /blocked|robots\.txt|non-retryable|allowlist|redirect|captcha|auth|certificate|tls|http\s+(?:400|401|403|404|410|418|451)/i.test(
+          msg
         );
+        if (isPermanent) {
+          permanentFailedDetailUrls.push({ url: entry.targetUrl, reason: msg.slice(0, 140) });
+        } else {
+          transientFailedDetailUrls.push({ url: entry.targetUrl, reason: msg.slice(0, 140) });
+        }
       }
     }
 
@@ -1189,6 +1285,9 @@ export const ongcAdapter: SourceAdapter = {
       warnings,
       detailPagesFetched,
       ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
+      ...(succeededDetailUrls.length > 0 ? { succeededDetailUrls } : {}),
+      ...(transientFailedDetailUrls.length > 0 ? { transientFailedDetailUrls } : {}),
+      ...(permanentFailedDetailUrls.length > 0 ? { permanentFailedDetailUrls } : {}),
     });
   },
 };

@@ -631,6 +631,17 @@ export const ibpsAdapter: SourceAdapter = {
     const deferredDetailUrls = Array.from(
       new Set([...(crpHub.deferredDetailUrls ?? []), ...(secondary.deferredDetailUrls ?? [])])
     );
+    const succeededDetailUrls = Array.from(
+      new Set([...(crpHub.succeededDetailUrls ?? []), ...(secondary.succeededDetailUrls ?? [])])
+    );
+    const transientFailedDetailUrls = [
+      ...(crpHub.transientFailedDetailUrls ?? []),
+      ...(secondary.transientFailedDetailUrls ?? []),
+    ];
+    const permanentFailedDetailUrls = [
+      ...(crpHub.permanentFailedDetailUrls ?? []),
+      ...(secondary.permanentFailedDetailUrls ?? []),
+    ];
 
     return makeEmptyAdapterResult('ibps-two-hop', {
       items: combined,
@@ -641,6 +652,9 @@ export const ibpsAdapter: SourceAdapter = {
       warnings: [...crpHub.warnings, ...secondary.warnings],
       detailPagesFetched: crpHub.detailPagesFetched + secondary.detailPagesFetched,
       ...(deferredDetailUrls.length > 0 ? { deferredDetailUrls } : {}),
+      ...(succeededDetailUrls.length > 0 ? { succeededDetailUrls } : {}),
+      ...(transientFailedDetailUrls.length > 0 ? { transientFailedDetailUrls } : {}),
+      ...(permanentFailedDetailUrls.length > 0 ? { permanentFailedDetailUrls } : {}),
     });
   },
 };

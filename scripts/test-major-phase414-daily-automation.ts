@@ -377,28 +377,35 @@ async function run() {
     assert.equal(goodRelease.released, true);
   });
 
-  // 3. Expired lock recovery (both transactional and non-transactional fallback)
-  await testMockFirestore('3. Expired lock is safely recovered by a new owner (tx & fallback)', async () => {
-    for (const useTx of [true, false]) {
-      const db = new FakeTransactionalFirestoreClient(useTx);
-      const clock = createClock('2026-12-26T00:00:00Z');
-      const repo = new FirestoreScannerRepository(db, clock);
+  // 3. Expired lock recovery (transactional) & fail-closed when runTransaction is unavailable
+  await testMockFirestore('3. Expired lock is safely recovered transactionally and fails closed without transactions', async () => {
+    const db = new FakeTransactionalFirestoreClient(true);
+    const clock = createClock('2026-12-26T00:00:00Z');
+    const repo = new FirestoreScannerRepository(db, clock);
 
-      const first = await repo.acquireExecutionLock('daily-discovery', 'crashed-owner', 5_000, clock.getNow());
-      assert.equal(first.acquired, true);
+    const first = await repo.acquireExecutionLock('daily-discovery', 'crashed-owner', 5_000, clock.getNow());
+    assert.equal(first.acquired, true);
 
-      // Before expiry: blocked
-      clock.tick(3_000);
-      const blocked = await repo.acquireExecutionLock('daily-discovery', 'new-owner', 5_000, clock.getNow());
-      assert.equal(blocked.acquired, false);
-      assert.equal(blocked.reason, 'already_held');
+    // Before expiry: blocked
+    clock.tick(3_000);
+    const blocked = await repo.acquireExecutionLock('daily-discovery', 'new-owner', 5_000, clock.getNow());
+    assert.equal(blocked.acquired, false);
+    assert.equal(blocked.reason, 'already_held');
 
-      // After expiry: recovered
-      clock.tick(3_000);
-      const recovered = await repo.acquireExecutionLock('daily-discovery', 'new-owner', 5_000, clock.getNow());
-      assert.equal(recovered.acquired, true);
-      assert.equal(recovered.recoveredExpiredLock, true);
-    }
+    // After expiry: recovered with higher fencing token
+    clock.tick(3_000);
+    const recovered = await repo.acquireExecutionLock('daily-discovery', 'new-owner', 5_000, clock.getNow());
+    assert.equal(recovered.acquired, true);
+    assert.equal(recovered.recoveredExpiredLock, true);
+    assert.ok((recovered.fencingToken ?? 0) > (first.fencingToken ?? 0));
+
+    // Without runTransaction support: must fail closed
+    const nonTxDb = new FakeTransactionalFirestoreClient(false);
+    const nonTxRepo = new FirestoreScannerRepository(nonTxDb, clock);
+    await assert.rejects(
+      () => nonTxRepo.acquireExecutionLock('daily-discovery', 'unsafe-owner', 5_000, clock.getNow()),
+      /LOCK_UNAVAILABLE/
+    );
   });
 
   // 4. Stale lock release refusal

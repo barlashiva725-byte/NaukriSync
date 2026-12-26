@@ -614,3 +614,87 @@ export function isVerifiedActiveJob(job: JobNotification, now?: Date): boolean {
     isJobActive(job, now)
   );
 }
+
+/**
+ * Returns true only when a record is both published and tagged as a
+ * Verified Official Notification (excludes Sample / Demo, Pending, Expired, Cancelled, and drafts).
+ */
+export function isVerifiedPublishedJob(job: JobNotification): boolean {
+  return (
+    job.isPublished === true &&
+    job.verificationStatus === 'Verified Official Notification'
+  );
+}
+
+/**
+ * Filters job records down to only published, genuinely verified, active official notifications
+ * eligible for display to normal users in listings, counts, search, filters, and matching.
+ */
+export function filterVerifiedOpenJobs(
+  jobs: JobNotification[],
+  now?: Date
+): JobNotification[] {
+  return jobs.filter(
+    (job) => job.isPublished === true && isVerifiedActiveJob(job, now)
+  );
+}
+
+export interface VerifiedDashboardStats {
+  eligibleVerifiedOpen: number;
+  manualReviewOpen: number;
+  closingSoon: number;
+  saved: number;
+  applied: number;
+  verifiedCount: number;
+}
+
+/**
+ * Computes dashboard KPI counts strictly from published, verified, active notifications.
+ * Sample / Demo Data, Pending Verification, Expired, Cancelled, and unpublished records are never counted.
+ */
+export function computeVerifiedDashboardStats(
+  jobs: JobNotification[],
+  resultsMap: Record<
+    string,
+    { status: string; isClosed: boolean; isClosingSoon: boolean }
+  >,
+  trackedMap: Record<string, { stage: string }>,
+  now?: Date
+): VerifiedDashboardStats {
+  let eligibleVerifiedOpen = 0;
+  let manualReviewOpen = 0;
+  let closingSoon = 0;
+  let saved = 0;
+  let applied = 0;
+  let verifiedCount = 0;
+
+  for (const job of filterVerifiedOpenJobs(jobs, now)) {
+    const res = resultsMap[job.id];
+    const rec = trackedMap[job.id];
+    if (!res || res.isClosed) continue;
+
+    verifiedCount++;
+    if (res.status === 'eligible') eligibleVerifiedOpen++;
+    if (res.status === 'manual_verification') manualReviewOpen++;
+    if (res.status !== 'not_eligible' && res.isClosingSoon) closingSoon++;
+
+    if (rec && rec.stage !== 'none') saved++;
+    if (
+      rec &&
+      (rec.stage === 'applied' ||
+        rec.stage === 'admit_card' ||
+        rec.stage === 'result')
+    ) {
+      applied++;
+    }
+  }
+
+  return {
+    eligibleVerifiedOpen,
+    manualReviewOpen,
+    closingSoon,
+    saved,
+    applied,
+    verifiedCount,
+  };
+}

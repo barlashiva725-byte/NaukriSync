@@ -70,7 +70,8 @@ export function classifyRetryability(input: {
       return { retryable: false, reason: `http_${input.httpStatus}_client_error` };
     }
     if (input.httpStatus >= 500 && input.httpStatus < 600) {
-      return { retryable: true, reason: `http_${input.httpStatus}` };
+      // Strictly retry only explicitly allowlisted transient 5xx statuses (500, 502, 503, 504)
+      return { retryable: false, reason: `http_${input.httpStatus}_non_retryable_5xx` };
     }
   }
 
@@ -99,6 +100,9 @@ export function classifyRetryability(input: {
       }
       if (parsedStatus >= 400 && parsedStatus < 500) {
         return { retryable: false, reason: `http_${parsedStatus}_permanent` };
+      }
+      if (parsedStatus >= 500 && parsedStatus < 600) {
+        return { retryable: false, reason: `http_${parsedStatus}_non_retryable_5xx` };
       }
     }
 
@@ -207,25 +211,44 @@ export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
+/**
+ * Returns remaining elapsed retry budget in ms (0 when exhausted).
+ */
+export function computeRemainingRetryBudgetMs(
+  startedAtMs: number,
+  maxTotalRetryElapsedMs: number,
+  nowMs = Date.now()
+): number {
+  if (!Number.isFinite(maxTotalRetryElapsedMs) || maxTotalRetryElapsedMs <= 0) return 0;
+  return Math.max(0, maxTotalRetryElapsedMs - Math.max(0, nowMs - startedAtMs));
+}
+
 const BEARER_RE = /Bearer\s+[A-Za-z0-9._~+\/-]+=*/gi;
+const BASIC_AUTH_RE = /Basic\s+[A-Za-z0-9+/=_-]{6,}/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const API_KEY_RE = /\b(?:AIza[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z._-]+|sk-[A-Za-z0-9_-]{10,})\b/g;
 const SECRET_KV_RE = /\b(api[_-]?key|token|secret|password|authorization|cookie|signature|x-goog-[a-z-]+)\s*[:=]\s*[^\s&;,]+/gi;
 const SENSITIVE_QUERY_RE = /([?&](?:token|key|api_?key|secret|sig|signature|auth|password|access_token|id_token)=)[^&#\s]+/gi;
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const PHONE_RE = /(?:\+91[-\s]?)?[6-9]\d{9}\b/g;
+const INTL_PHONE_RE = /(?<!\w)\+[1-9]\d{0,2}[-\s]?(?:\(\d{2,5}\)|\d{2,5})[-\s]?\d{3,5}[-\s]?\d{3,5}(?!\w)/g;
+const IN_MOBILE_RE = /(?:\+91[-\s]?)?[6-9]\d{9}\b/g;
 
 /**
- * Redacts PII, tokens, secrets, and sensitive URL query parameters from log/history text.
+ * Redacts PII, tokens, secrets, Basic auth headers, bare JWTs, emails,
+ * Indian and international phone numbers, and sensitive URL query parameters.
  */
 export function redactSensitiveText(input: string, maxLen = 300): string {
   return input
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
     .replace(BEARER_RE, 'Bearer [redacted]')
+    .replace(BASIC_AUTH_RE, 'Basic [redacted]')
+    .replace(JWT_RE, '[redacted-jwt]')
     .replace(API_KEY_RE, '[redacted-key]')
     .replace(SENSITIVE_QUERY_RE, '$1[redacted]')
     .replace(SECRET_KV_RE, '$1=[redacted]')
     .replace(EMAIL_RE, '[redacted-email]')
-    .replace(PHONE_RE, '[redacted-phone]')
+    .replace(INTL_PHONE_RE, (m) => (m.replace(/\D/g, '').length >= 10 && m.replace(/\D/g, '').length <= 15 ? '[redacted-phone]' : m))
+    .replace(IN_MOBILE_RE, '[redacted-phone]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, maxLen);

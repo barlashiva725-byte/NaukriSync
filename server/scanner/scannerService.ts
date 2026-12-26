@@ -63,6 +63,9 @@ import {
   type AcquireLockResult,
   type AmendmentRecord,
   type DailyUserAlert,
+  type DeferredUrlEntry,
+  type DeferredUrlQueueSaveResult,
+  type ExecutionCooldownState,
   type ExtractedNoticeCandidate,
   type JobChangeEvent,
   type OriginalJobSnapshot,
@@ -80,6 +83,7 @@ import {
 import {
   classifyRetryability,
   computeBackoffDelayMs,
+  computeRemainingRetryBudgetMs,
   parseRetryAfterMs,
   redactSensitiveText,
   sleepAbortable,
@@ -168,6 +172,7 @@ export interface FetchWithRetryOptions {
   maxBackoffMs?: number;
   jitterRatio?: number;
   maxRetryAfterMs?: number;
+  maxTotalRetryElapsedMs?: number;
   signal?: AbortSignal;
   randomFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
@@ -201,9 +206,12 @@ async function fetchAndReadWithTimeout<T>(
   const baseBackoffMs = options?.baseBackoffMs ?? SCANNER_CONFIG.http.baseBackoffMs;
   const maxBackoffMs = options?.maxBackoffMs ?? SCANNER_CONFIG.automation.maxBackoffMs;
   const maxRetryAfterMs = options?.maxRetryAfterMs ?? SCANNER_CONFIG.automation.maxRetryAfterMs;
+  const maxTotalRetryElapsedMs =
+    options?.maxTotalRetryElapsedMs ?? SCANNER_CONFIG.automation.maxTotalRetryElapsedMs;
   const jitterRatio = options?.jitterRatio ?? SCANNER_CONFIG.automation.jitterRatio;
   const sleep =
     options?.sleepFn ?? ((ms: number) => sleepAbortable(ms, options?.signal));
+  const fetchStartedAtMs = Date.now();
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= SCANNER_CONFIG.http.maxRetries; attempt++) {
@@ -331,7 +339,13 @@ async function fetchAndReadWithTimeout<T>(
     }
 
     if (attempt < SCANNER_CONFIG.http.maxRetries) {
-      options?.onRetry?.();
+      const remainingBudgetMs = computeRemainingRetryBudgetMs(
+        fetchStartedAtMs,
+        maxTotalRetryElapsedMs
+      );
+      if (remainingBudgetMs <= 0) {
+        break;
+      }
       const delay = computeBackoffDelayMs({
         attempt,
         baseBackoffMs,
@@ -341,6 +355,10 @@ async function fetchAndReadWithTimeout<T>(
         maxRetryAfterMs,
         randomFn: options?.randomFn,
       });
+      if (delay > remainingBudgetMs) {
+        break;
+      }
+      options?.onRetry?.();
       if (delay > 0) {
         await sleep(delay);
       }
@@ -484,7 +502,9 @@ export class InMemoryScannerRepository implements ScannerRepository {
   public readonly originalSnapshots = new Map<string, OriginalJobSnapshot>();
   public readonly scanRuns: ScanRunRecord[] = [];
   public readonly deferredDetailUrls = new Map<string, string[]>();
+  public readonly deferredDetailEntries = new Map<string, DeferredUrlEntry[]>();
   public readonly executionLocks = new Map<string, ScanExecutionLock>();
+  public readonly executionStates = new Map<string, ExecutionCooldownState>();
   public readonly executionSummaries: ScanExecutionSummaryRecord[] = [];
   public readonly sourceHealth = new Map<string, SourceHealthSnapshot>();
   public readonly users: RegisteredUserRecord[];
@@ -538,20 +558,110 @@ export class InMemoryScannerRepository implements ScannerRepository {
     this.scanRuns.push(run);
   }
 
+  private normalizeDeferredEntries(entries: DeferredUrlEntry[]): {
+    entries: DeferredUrlEntry[];
+    truncatedCount: number;
+    terminalCount: number;
+  } {
+    const byUrl = new Map<string, DeferredUrlEntry>();
+    for (const raw of entries) {
+      const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+      if (!url) continue;
+      if (!byUrl.has(url)) {
+        byUrl.set(url, {
+          url,
+          status: raw.status === 'failed_terminal' ? 'failed_terminal' : 'queued',
+          retryCount: Math.max(0, Math.floor(Number(raw.retryCount) || 0)),
+          firstSeenAt: raw.firstSeenAt || new Date().toISOString(),
+          ...(raw.lastAttemptedAt ? { lastAttemptedAt: raw.lastAttemptedAt } : {}),
+          ...(raw.lastFailedAt ? { lastFailedAt: raw.lastFailedAt } : {}),
+          ...(raw.lastError ? { lastError: redactSensitiveText(raw.lastError, 240) } : {}),
+        });
+      }
+    }
+    const queuedAll: DeferredUrlEntry[] = [];
+    const terminalAll: DeferredUrlEntry[] = [];
+    for (const entry of byUrl.values()) {
+      if (entry.status === 'failed_terminal') {
+        terminalAll.push(entry);
+      } else {
+        queuedAll.push(entry);
+      }
+    }
+    const maxQueued = SCANNER_CONFIG.automation.maxDeferredUrlsPerSource;
+    const maxTerminal = SCANNER_CONFIG.automation.maxTerminalDeferredUrlsPerSource;
+    const queued = queuedAll.slice(0, maxQueued);
+    const terminal = terminalAll.slice(-maxTerminal);
+    const truncatedCount = Math.max(0, queuedAll.length - queued.length);
+    return {
+      entries: [...queued, ...terminal],
+      truncatedCount,
+      terminalCount: terminal.length,
+    };
+  }
+
   async listDeferredDetailUrls(sourceId: string): Promise<string[]> {
-    return [...(this.deferredDetailUrls.get(sourceId) ?? [])];
+    const entries = await this.listDeferredDetailEntries(sourceId);
+    return entries.filter((e) => e.status === 'queued').map((e) => e.url);
   }
 
   async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
-    const unique = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean))).slice(
-      0,
-      SCANNER_CONFIG.automation.maxDeferredUrlsPerSource
-    );
-    if (unique.length === 0) {
+    const nowIso = new Date().toISOString();
+    const entries: DeferredUrlEntry[] = urls.map((url) => ({
+      url,
+      status: 'queued',
+      retryCount: 0,
+      firstSeenAt: nowIso,
+    }));
+    await this.saveDeferredDetailEntries(sourceId, entries);
+  }
+
+  async listDeferredDetailEntries(sourceId: string): Promise<DeferredUrlEntry[]> {
+    const stored = this.deferredDetailEntries.get(sourceId);
+    if (stored) {
+      return stored.map((e) => ({ ...e }));
+    }
+    const legacy = this.deferredDetailUrls.get(sourceId) ?? [];
+    const nowIso = new Date().toISOString();
+    return legacy.map((url) => ({
+      url,
+      status: 'queued' as const,
+      retryCount: 0,
+      firstSeenAt: nowIso,
+    }));
+  }
+
+  async saveDeferredDetailEntries(
+    sourceId: string,
+    entries: DeferredUrlEntry[]
+  ): Promise<DeferredUrlQueueSaveResult> {
+    const normalized = this.normalizeDeferredEntries(entries);
+    if (normalized.entries.length === 0) {
+      this.deferredDetailEntries.delete(sourceId);
       this.deferredDetailUrls.delete(sourceId);
     } else {
-      this.deferredDetailUrls.set(sourceId, unique);
+      this.deferredDetailEntries.set(sourceId, normalized.entries);
+      const queuedUrls = normalized.entries.filter((e) => e.status === 'queued').map((e) => e.url);
+      if (queuedUrls.length > 0) {
+        this.deferredDetailUrls.set(sourceId, queuedUrls);
+      } else {
+        this.deferredDetailUrls.delete(sourceId);
+      }
     }
+    return {
+      savedCount: normalized.entries.filter((e) => e.status === 'queued').length,
+      truncatedCount: normalized.truncatedCount,
+      terminalCount: normalized.terminalCount,
+    };
+  }
+
+  async updateDeferredDetailEntries(
+    sourceId: string,
+    updater: (existing: DeferredUrlEntry[]) => DeferredUrlEntry[]
+  ): Promise<DeferredUrlQueueSaveResult> {
+    const existing = await this.listDeferredDetailEntries(sourceId);
+    const next = updater(existing);
+    return this.saveDeferredDetailEntries(sourceId, next);
   }
 
   async acquireExecutionLock(
@@ -574,19 +684,24 @@ export class InMemoryScannerRepository implements ScannerRepository {
         existingExpiresAt: existing.expiresAt,
       };
     }
+    const isSameOwner = Boolean(existing && existing.ownerId === safeOwner);
+    const prevToken = typeof existing?.fencingToken === 'number' ? existing.fencingToken : 0;
+    const fencingToken = isSameOwner ? prevToken : prevToken + 1;
     const expiresAtMs = nowMs + safeTtl;
     const lock: ScanExecutionLock = {
       lockKey,
       ownerId: safeOwner,
-      acquiredAt: existing?.ownerId === safeOwner ? existing.acquiredAt : nowIso,
+      acquiredAt: isSameOwner && existing ? existing.acquiredAt : nowIso,
       heartbeatAt: nowIso,
       expiresAt: new Date(expiresAtMs).toISOString(),
       expiresAtMs,
+      fencingToken,
     };
     this.executionLocks.set(lockKey, lock);
     return {
       acquired: true,
       ownerId: safeOwner,
+      fencingToken,
       lock,
       recoveredExpiredLock: Boolean(existing && existing.ownerId !== safeOwner),
     };
@@ -596,12 +711,21 @@ export class InMemoryScannerRepository implements ScannerRepository {
     lockKey: string,
     ownerId: string,
     ttlMs: number,
-    now = new Date()
+    now = new Date(),
+    expectedFencingToken?: number
   ): Promise<boolean> {
     const existing = this.executionLocks.get(lockKey);
+    const nowMs = now.getTime();
     if (!existing || existing.ownerId !== ownerId.trim()) return false;
+    if (existing.expiresAtMs <= nowMs) return false;
+    if (
+      expectedFencingToken !== undefined &&
+      existing.fencingToken !== expectedFencingToken
+    ) {
+      return false;
+    }
     const safeTtl = Math.min(Math.max(Math.round(ttlMs || SCANNER_CONFIG.automation.defaultLockTtlMs), 1_000), 3_600_000);
-    const expiresAtMs = now.getTime() + safeTtl;
+    const expiresAtMs = nowMs + safeTtl;
     this.executionLocks.set(lockKey, {
       ...existing,
       heartbeatAt: now.toISOString(),
@@ -611,12 +735,40 @@ export class InMemoryScannerRepository implements ScannerRepository {
     return true;
   }
 
-  async releaseExecutionLock(lockKey: string, ownerId: string): Promise<ReleaseLockResult> {
+  async releaseExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    expectedFencingToken?: number
+  ): Promise<ReleaseLockResult> {
     const existing = this.executionLocks.get(lockKey);
     if (!existing) return { released: false, reason: 'not_found' };
     if (existing.ownerId !== ownerId.trim()) return { released: false, reason: 'not_owner' };
+    if (
+      expectedFencingToken !== undefined &&
+      existing.fencingToken !== expectedFencingToken
+    ) {
+      return { released: false, reason: 'fencing_token_mismatch' };
+    }
     this.executionLocks.delete(lockKey);
     return { released: true };
+  }
+
+  async getExecutionState(lockKey: string): Promise<ExecutionCooldownState | null> {
+    const state = this.executionStates.get(lockKey);
+    return state ? { ...state } : null;
+  }
+
+  async recordExecutionCompleted(
+    lockKey: string,
+    completedAtMs: number,
+    executionId: string
+  ): Promise<void> {
+    const prev = this.executionStates.get(lockKey);
+    const nextMs = Math.max(prev?.lastCompletedAtMs ?? 0, completedAtMs);
+    this.executionStates.set(lockKey, {
+      lastCompletedAtMs: nextMs,
+      lastExecutionId: executionId,
+    });
   }
 
   async saveExecutionSummary(record: ScanExecutionSummaryRecord): Promise<void> {
@@ -831,6 +983,7 @@ export interface PipelineOptions {
   maxBackoffMs?: number;
   jitterRatio?: number;
   maxRetryAfterMs?: number;
+  maxTotalRetryElapsedMs?: number;
   randomFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
   /** Optional cancellation signal propagated from Cloud Run timeout or SIGTERM. */
@@ -841,6 +994,12 @@ export interface PipelineOptions {
   trigger?: ScanExecutionSummaryRecord['trigger'];
   /** Optional lock owner ID stored in execution history summary. */
   lockOwnerId?: string;
+  /** Optional fencing token captured when lock was acquired. */
+  fencingToken?: number;
+  /** Optional hook asserting this worker still holds lock ownership before persisting/advancing. */
+  assertOwnership?: () => Promise<void> | void;
+  /** Optional live progress callback for preserving partial counts on timeout/crash. */
+  onProgress?: (partial: Partial<ScanExecutionSummaryRecord>) => void;
   now?: Date;
   maxDetailPagesPerRun?: number;
   geminiMaxConcurrent?: number;
@@ -872,6 +1031,9 @@ export interface PipelineSummary {
   sourcesFailed: number;
   sourcesSkipped: number;
   deferredUrlsCount: number;
+  deferredQueueTruncatedCount: number;
+  healthPersistenceFailed: boolean;
+  summaryPersistenceFailed: boolean;
   skippedSourceReasons: SkippedSourceReason[];
   fetchesSucceeded: number;
   fetchesFailed: number;
@@ -915,7 +1077,7 @@ async function fetchRobotsForOrigin(
   targetUrl: string,
   fetchFn: typeof fetch,
   allowedHostnames: ReadonlySet<string>,
-  retryOpts?: Pick<FetchWithRetryOptions, 'baseBackoffMs' | 'maxBackoffMs' | 'jitterRatio' | 'maxRetryAfterMs' | 'signal' | 'randomFn' | 'sleepFn'>
+  retryOpts?: Pick<FetchWithRetryOptions, 'baseBackoffMs' | 'maxBackoffMs' | 'jitterRatio' | 'maxRetryAfterMs' | 'maxTotalRetryElapsedMs' | 'signal' | 'randomFn' | 'sleepFn'>
 ): Promise<RobotsCheckResult> {
   try {
     const parsed = new URL(targetUrl);
@@ -937,6 +1099,7 @@ async function fetchRobotsForOrigin(
         maxBackoffMs: retryOpts?.maxBackoffMs,
         jitterRatio: retryOpts?.jitterRatio,
         maxRetryAfterMs: retryOpts?.maxRetryAfterMs,
+        maxTotalRetryElapsedMs: retryOpts?.maxTotalRetryElapsedMs,
         signal: retryOpts?.signal,
         randomFn: retryOpts?.randomFn,
         sleepFn: retryOpts?.sleepFn,
@@ -1000,14 +1163,29 @@ export async function runDiscoveryPipeline(
     maxBackoffMs: options.maxBackoffMs,
     jitterRatio: options.jitterRatio,
     maxRetryAfterMs: options.maxRetryAfterMs,
+    maxTotalRetryElapsedMs: options.maxTotalRetryElapsedMs,
     signal: options.signal,
     randomFn: options.randomFn,
     sleepFn: options.sleepFn,
   };
   const sourceHealthUpdates: SourceHealthSnapshot[] = [];
   const deferredCountBySource = new Map<string, number>();
+  let deferredQueueTruncatedCount = 0;
+  let healthPersistenceFailed = false;
+  let summaryPersistenceFailed = false;
   let cancelled = false;
   let lastErrorSummary = '';
+
+  const assertActiveExecution = async () => {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new Error('EXECUTION_CANCELLED: execution aborted.');
+    }
+    if (options.assertOwnership) {
+      await options.assertOwnership();
+    }
+  };
 
   const recordRun = async (run: ScanRunRecord) => {
     if (!dryRun) {
@@ -1031,6 +1209,7 @@ export async function runDiscoveryPipeline(
       }
       options.onSourceHealthUpdated?.(next);
     } catch (healthErr) {
+      healthPersistenceFailed = true;
       const msg = healthErr instanceof Error ? healthErr.message : 'source health persist failed';
       bumpError(classifyScannerError(msg));
       lastErrorSummary = redactSensitiveText(msg, 240);
@@ -1133,6 +1312,11 @@ export async function runDiscoveryPipeline(
         }
       }
       if (applyDelay) {
+        if (options.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new Error('EXECUTION_CANCELLED: aborted before rate limit wait');
+        }
         await rateLimiter.waitForDomain(url, crawlDelayMs);
       }
       return { allowed: true, crawlDelayMs };
@@ -1142,6 +1326,7 @@ export async function runDiscoveryPipeline(
       allowedHostnames,
       maxDetailPagesPerRun,
       maxNoticesPerSource: SCANNER_CONFIG.http.maxNoticesPerSource,
+      signal: options.signal,
       ...(resumeDeferredUrls && resumeDeferredUrls.length > 0 ? { resumeDeferredUrls } : {}),
       prepareRequest: (url: string) => checkRobotsAndRateLimit(url, false),
       fetchText: async (url: string, fetchOpts?: { maxResponseBytes?: number }) => {
@@ -1404,10 +1589,87 @@ export async function runDiscoveryPipeline(
   let updatedJobs = 0;
   let duplicatesSkipped = 0;
 
+  const emitProgress = () => {
+    if (!options.onProgress) return;
+    const sourcesSkipped = runs.filter((r) => r.status === 'skipped_policy').length;
+    const sourcesAttempted = runs.length - sourcesSkipped;
+    const sourcesSucceeded = runs.filter((r) => r.status === 'success' || r.status === 'partial').length;
+    const sourcesFailed = runs.filter((r) => r.status === 'failed' || r.status === 'blocked_access').length;
+    const deferredUrlsCount = Array.from(deferredCountBySource.values()).reduce((sum, n) => sum + n, 0);
+    const errorCategories: Record<string, number> = {};
+    for (const [key, count] of Object.entries(errorClassifications)) {
+      if (typeof count === 'number' && count > 0) errorCategories[key] = count;
+    }
+    options.onProgress({
+      sourcesTotal: sources.length,
+      sourcesAttempted,
+      sourcesSucceeded,
+      sourcesFailed,
+      sourcesSkipped,
+      deferredUrlsCount,
+      deferredQueueTruncatedCount,
+      newJobs,
+      verifiedJobs,
+      pendingJobs,
+      updatedJobs,
+      duplicatesSkipped,
+      retriesTotal,
+      errorCategories,
+      ...(lastErrorSummary ? { lastErrorSummary } : {}),
+      healthPersistenceFailed,
+      summaryPersistenceFailed,
+    });
+  };
+
+  if (!dryRun && repository.saveExecutionSummary) {
+    try {
+      await repository.saveExecutionSummary({
+        executionId,
+        trigger,
+        startedAt,
+        completedAt: startedAt,
+        durationMs: 0,
+        status: 'running',
+        sourcesTotal: sources.length,
+        sourcesAttempted: 0,
+        sourcesSucceeded: 0,
+        sourcesFailed: 0,
+        sourcesSkipped: 0,
+        deferredUrlsCount: 0,
+        newJobs: 0,
+        verifiedJobs: 0,
+        pendingJobs: 0,
+        updatedJobs: 0,
+        duplicatesSkipped: 0,
+        retriesTotal: 0,
+        errorCategories: {},
+        ...(options.lockOwnerId ? { lockOwnerId: options.lockOwnerId } : {}),
+        ...(options.fencingToken !== undefined ? { fencingToken: options.fencingToken } : {}),
+        schedulerActive: false,
+        autoPublishAllowed: false,
+      });
+    } catch (initSummaryErr) {
+      summaryPersistenceFailed = true;
+      const msg = initSummaryErr instanceof Error ? initSummaryErr.message : 'initial summary persist failed';
+      bumpError(classifyScannerError(msg));
+      lastErrorSummary = redactSensitiveText(msg, 240);
+    }
+  }
+
   for (const source of sources) {
     if (options.signal?.aborted) {
       cancelled = true;
       lastErrorSummary = 'Execution cancelled before starting remaining source(s).';
+      break;
+    }
+    try {
+      await assertActiveExecution();
+    } catch (guardErr) {
+      cancelled = true;
+      lastErrorSummary = redactSensitiveText(
+        guardErr instanceof Error ? guardErr.message : 'Execution ownership lost.',
+        240
+      );
       break;
     }
 
@@ -1468,6 +1730,11 @@ export async function runDiscoveryPipeline(
         errorMessage: reason,
       };
       await recordRun(run);
+      await recordSourceHealth(source, {
+        allowlistBlocked: true,
+        reason,
+      });
+      emitProgress();
       continue;
     }
 
@@ -1484,9 +1751,19 @@ export async function runDiscoveryPipeline(
     try {
       const adapter = resolveSourceAdapter(source);
       resolvedAdapterId = adapter.adapterId;
-      const priorDeferredUrls = repository.listDeferredDetailUrls
-        ? await repository.listDeferredDetailUrls(source.sourceId)
+      const priorDeferredEntries: DeferredUrlEntry[] = repository.listDeferredDetailEntries
+        ? await repository.listDeferredDetailEntries(source.sourceId)
+        : repository.listDeferredDetailUrls
+        ? (await repository.listDeferredDetailUrls(source.sourceId)).map((url) => ({
+            url,
+            status: 'queued' as const,
+            retryCount: 0,
+            firstSeenAt: now.toISOString(),
+          }))
         : [];
+      const priorDeferredUrls = priorDeferredEntries
+        .filter((e) => e.status === 'queued')
+        .map((e) => e.url);
       if (priorDeferredUrls.length > 0) {
         deferredCountBySource.set(source.sourceId, priorDeferredUrls.length);
       }
@@ -1516,18 +1793,28 @@ export async function runDiscoveryPipeline(
         };
         await recordRun(run);
         const lowerPolicy = discovery.policySkippedReason.toLowerCase();
+        const isDnsPolicyBlock = lowerPolicy.includes('blocked dns');
+        const isAllowlistBlock = lowerPolicy.includes('allowlist') || lowerPolicy.includes('not approved');
+        const isRobots5xx = /\bhttp\s+5\d{2}\b/i.test(discovery.policySkippedReason);
         await recordSourceHealth(source, {
-          robotsStatus: lowerPolicy.includes('403')
-            ? 'blocked_403'
-            : lowerPolicy.includes('418')
-            ? 'blocked_418'
-            : lowerPolicy.includes('50')
-            ? 'server_error_5xx'
-            : lowerPolicy.includes('robots')
-            ? 'blocked_403'
-            : undefined,
+          ...(isDnsPolicyBlock ? { dnsPolicyBlocked: true } : {}),
+          ...(isAllowlistBlock && !isDnsPolicyBlock ? { allowlistBlocked: true } : {}),
+          ...(!isDnsPolicyBlock && !isAllowlistBlock
+            ? {
+                robotsStatus: lowerPolicy.includes('403')
+                  ? 'blocked_403'
+                  : lowerPolicy.includes('418')
+                  ? 'blocked_418'
+                  : isRobots5xx
+                  ? 'server_error_5xx'
+                  : lowerPolicy.includes('robots')
+                  ? 'blocked_403'
+                  : undefined,
+              }
+            : {}),
           reason: discovery.policySkippedReason,
         });
+        emitProgress();
         continue;
       }
 
@@ -1589,13 +1876,6 @@ export async function runDiscoveryPipeline(
       srcDetailPagesFetched = discovery.detailPagesFetched;
       srcDeferredDetailUrls = discovery.deferredDetailUrls;
 
-      if (!options.signal?.aborted) {
-        deferredCountBySource.set(source.sourceId, (discovery.deferredDetailUrls ?? []).length);
-        if (!dryRun && repository.saveDeferredDetailUrls) {
-          await repository.saveDeferredDetailUrls(source.sourceId, discovery.deferredDetailUrls ?? []);
-        }
-      }
-
       // Phase 4.15 deterministic batch processing:
       // 1. Extract all candidate advertisements and amendments first.
       // 2. Process parent advertisements BEFORE amendments (deferring Expired status for any new parent
@@ -1623,6 +1903,7 @@ export async function runDiscoveryPipeline(
       let prepIdx = 0;
 
       for (const rawItem of rawItems) {
+        await assertActiveExecution();
         extractionsAttempted++;
         const parentPageContext = `${rawItem.summaryText ?? ''}\n${rawItem.rawContent ?? ''}`.slice(0, 1_500);
         let extraction = extractStructuredNotice(rawItem, source, {
@@ -1646,6 +1927,7 @@ export async function runDiscoveryPipeline(
           const pdfResult = await fetchAndExtractOfficialPdf(rawItem.officialPdfUrl, sourceFetchFn, {
             allowedHostnames: allowedHosts,
             maxPages: sourceMaxPages,
+            signal: options.signal,
             beforeRequest: async (pdfHopUrl) => {
               if (!isAllowedOfficialUrl(pdfHopUrl, allowedHosts)) {
                 bumpError('allowlist_blocked');
@@ -1732,6 +2014,9 @@ export async function runDiscoveryPipeline(
             const qualityLabel = pdfResult.pdfQuality ?? 'scanned_or_empty';
             pdfNote = `PDF appears scanned/image-only (quality=${qualityLabel}); manual or OCR verification required.`;
             runWarnings.push(pdfNote);
+          } else if (pdfResult.failureKind === 'cancelled') {
+            pdfStats.attempted = Math.max(0, pdfStats.attempted - 1);
+            throw new Error(`EXECUTION_CANCELLED: ${pdfResult.reason || 'PDF extraction cancelled'}`);
           } else {
             pdfStats.failed++;
             extraction = extractStructuredNotice(rawItem, source, {
@@ -1907,6 +2192,7 @@ export async function runDiscoveryPipeline(
 
       // Phase 4.15 Step 2: Materialize parent advertisements first (deferring Expired stamping if a same-run extension applies)
       for (const entry of parentEntries) {
+        await assertActiveExecution();
         const { rawItem, pdfNote, contentHash, candidate, replacedGenericAnchor } = entry;
         const reconciliation = reconcileCandidateWithExisting(
           candidate,
@@ -2008,6 +2294,7 @@ export async function runDiscoveryPipeline(
 
       // Phase 4.15 Step 3: Reconcile same-run amendments chronologically
       for (const entry of amendmentEntries) {
+        await assertActiveExecution();
         const { rawItem, extraction, resolvedTitle, contentHash, amendmentDetailsWithHash, candidate } = entry;
         const reconciliation = reconcileCandidateWithExisting(
           candidate,
@@ -2268,6 +2555,7 @@ export async function runDiscoveryPipeline(
           verificationNotes: mergeVerificationNotes(currentJob.verificationNotes ?? '', finalNoteSuffix, 1000),
           updatedAt: now.toISOString(),
         };
+        await assertActiveExecution();
         if (!dryRun) {
           await repository.upsertJob(finalizedJob, meta.entry.contentHash);
         }
@@ -2278,6 +2566,161 @@ export async function runDiscoveryPipeline(
         } else {
           srcPending++;
           pendingJobs++;
+        }
+      }
+
+      // Persist deferred detail URL queue ONLY AFTER extraction and persistence succeed (at-least-once durability)
+      await assertActiveExecution();
+      const attemptTimestampIso = new Date().toISOString();
+      const maxRetriesForUrl = SCANNER_CONFIG.automation.maxDeferredUrlRetries;
+      const tracksDetailOutcomes =
+        discovery.succeededDetailUrls !== undefined ||
+        discovery.transientFailedDetailUrls !== undefined ||
+        discovery.permanentFailedDetailUrls !== undefined;
+      const succeededSet = new Set((discovery.succeededDetailUrls ?? []).map((u) => u.trim()).filter(Boolean));
+      const transientMap = new Map(
+        (discovery.transientFailedDetailUrls ?? [])
+          .filter((r) => r.url?.trim())
+          .map((r) => [r.url.trim(), r.reason])
+      );
+      const permanentMap = new Map(
+        (discovery.permanentFailedDetailUrls ?? [])
+          .filter((r) => r.url?.trim())
+          .map((r) => [r.url.trim(), r.reason])
+      );
+      const newDeferredList = (discovery.deferredDetailUrls ?? []).map((u) => u.trim()).filter(Boolean);
+      const newDeferredSet = new Set(newDeferredList);
+
+      const mergeDeferredEntries = (existing: DeferredUrlEntry[]): DeferredUrlEntry[] => {
+        const existingMap = new Map(existing.map((e) => [e.url, e]));
+        const result: DeferredUrlEntry[] = [];
+        const seen = new Set<string>();
+
+        const pushEntry = (entry: DeferredUrlEntry) => {
+          if (seen.has(entry.url)) return;
+          seen.add(entry.url);
+          result.push(entry);
+        };
+
+        // 1. Preserve existing FIFO queued entries unless explicitly succeeded, failed, or superseded by legacy list
+        for (const prev of existing) {
+          if (prev.status === 'failed_terminal') continue;
+          if (succeededSet.has(prev.url) && !transientMap.has(prev.url) && !permanentMap.has(prev.url)) {
+            continue;
+          }
+          if (permanentMap.has(prev.url)) {
+            pushEntry({
+              ...prev,
+              status: 'failed_terminal',
+              lastAttemptedAt: attemptTimestampIso,
+              lastFailedAt: attemptTimestampIso,
+              lastError: redactSensitiveText(permanentMap.get(prev.url) ?? 'Permanent detail failure', 240),
+            });
+            continue;
+          }
+          if (transientMap.has(prev.url)) {
+            const nextRetry = prev.retryCount + 1;
+            const exhausted = nextRetry > maxRetriesForUrl;
+            pushEntry({
+              ...prev,
+              status: exhausted ? 'failed_terminal' : 'queued',
+              retryCount: nextRetry,
+              lastAttemptedAt: attemptTimestampIso,
+              lastFailedAt: attemptTimestampIso,
+              lastError: redactSensitiveText(transientMap.get(prev.url) ?? 'Transient detail failure', 240),
+            });
+            continue;
+          }
+          if (tracksDetailOutcomes || newDeferredSet.has(prev.url)) {
+            pushEntry({ ...prev });
+          }
+        }
+
+        // 2. Append newly deferred URLs (preserving FIFO)
+        for (const url of newDeferredList) {
+          if (seen.has(url)) continue;
+          const prev = existingMap.get(url);
+          if (prev?.status === 'failed_terminal') continue;
+          pushEntry({
+            url,
+            status: 'queued',
+            retryCount: prev?.retryCount ?? 0,
+            firstSeenAt: prev?.firstSeenAt ?? attemptTimestampIso,
+            ...(prev?.lastAttemptedAt ? { lastAttemptedAt: prev.lastAttemptedAt } : {}),
+            ...(prev?.lastFailedAt ? { lastFailedAt: prev.lastFailedAt } : {}),
+            ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+          });
+        }
+
+        // 3. Append newly transient-failed URLs
+        for (const [url, reason] of transientMap.entries()) {
+          if (seen.has(url)) continue;
+          const prev = existingMap.get(url);
+          const nextRetry = (prev?.retryCount ?? 0) + 1;
+          const exhausted = nextRetry > maxRetriesForUrl;
+          pushEntry({
+            url,
+            status: exhausted ? 'failed_terminal' : 'queued',
+            retryCount: nextRetry,
+            firstSeenAt: prev?.firstSeenAt ?? attemptTimestampIso,
+            lastAttemptedAt: attemptTimestampIso,
+            lastFailedAt: attemptTimestampIso,
+            lastError: redactSensitiveText(reason, 240),
+          });
+        }
+
+        // 4. Preserve existing terminal entries and append newly permanent-failed URLs
+        for (const prev of existing) {
+          if (prev.status === 'failed_terminal' && !seen.has(prev.url)) {
+            pushEntry({ ...prev });
+          }
+        }
+        for (const [url, reason] of permanentMap.entries()) {
+          if (seen.has(url)) continue;
+          const prev = existingMap.get(url);
+          pushEntry({
+            url,
+            status: 'failed_terminal',
+            retryCount: prev?.retryCount ?? 0,
+            firstSeenAt: prev?.firstSeenAt ?? attemptTimestampIso,
+            lastAttemptedAt: attemptTimestampIso,
+            lastFailedAt: attemptTimestampIso,
+            lastError: redactSensitiveText(reason, 240),
+          });
+        }
+
+        return result;
+      };
+
+      const nextEntriesPreview = mergeDeferredEntries(priorDeferredEntries);
+      const nextQueuedUrls = nextEntriesPreview.filter((e) => e.status === 'queued').map((e) => e.url);
+      srcDeferredDetailUrls = nextQueuedUrls;
+      deferredCountBySource.set(source.sourceId, nextQueuedUrls.length);
+
+      if (!dryRun) {
+        let saveResult: DeferredUrlQueueSaveResult | undefined;
+        if (repository.updateDeferredDetailEntries) {
+          saveResult = await repository.updateDeferredDetailEntries(source.sourceId, mergeDeferredEntries);
+        } else if (repository.saveDeferredDetailEntries) {
+          saveResult = await repository.saveDeferredDetailEntries(source.sourceId, nextEntriesPreview);
+        } else if (repository.saveDeferredDetailUrls) {
+          await repository.saveDeferredDetailUrls(source.sourceId, nextQueuedUrls);
+          const cap = SCANNER_CONFIG.automation.maxDeferredUrlsPerSource;
+          const truncated = Math.max(0, nextQueuedUrls.length - cap);
+          saveResult = {
+            savedCount: Math.min(nextQueuedUrls.length, cap),
+            truncatedCount: truncated,
+            terminalCount: nextEntriesPreview.filter((e) => e.status === 'failed_terminal').length,
+          };
+        }
+        if (saveResult) {
+          deferredCountBySource.set(source.sourceId, saveResult.savedCount);
+          if (saveResult.truncatedCount > 0) {
+            deferredQueueTruncatedCount += saveResult.truncatedCount;
+            runWarnings.push(
+              `Deferred detail URL queue truncated by ${saveResult.truncatedCount} item(s) due to cap (${SCANNER_CONFIG.automation.maxDeferredUrlsPerSource}).`
+            );
+          }
         }
       }
 
@@ -2308,6 +2751,7 @@ export async function runDiscoveryPipeline(
         noticesDiscovered: srcChecked,
         httpStatus: 200,
       });
+      emitProgress();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected scanner error.';
       const safeMsg = redactSensitiveText(msg, 240);
@@ -2340,51 +2784,47 @@ export async function runDiscoveryPipeline(
           : {}),
         errorMessage: safeMsg,
       };
-      await recordRun(run);
+      try {
+        await recordRun(run);
+      } catch (recordErr) {
+        const recordMsg = recordErr instanceof Error ? recordErr.message : '';
+        if (recordMsg.includes('EXECUTION_CANCELLED') || isCancelledErr) {
+          cancelled = true;
+          runs.push(run);
+        } else {
+          throw recordErr;
+        }
+      }
       if (!isCancelledErr) {
         const lower = msg.toLowerCase();
         const httpMatch = msg.match(/\bHTTP\s+([45]\d{2})\b/i);
+        const isDnsPolicyBlocked = lower.includes('blocked dns');
+        const isAllowlistBlocked =
+          lower.includes('blocked non-official') ||
+          lower.includes('blocked unsafe redirect') ||
+          lower.includes('blocked redirect to non-official') ||
+          lower.includes('rejected by exact per-source');
         await recordSourceHealth(source, {
           httpStatus: httpMatch ? Number(httpMatch[1]) : null,
           timeoutError: lower.includes('timed out') || lower.includes('timeout'),
-          dnsError: lower.includes('blocked dns') || lower.includes('enotfound'),
+          dnsPolicyBlocked: isDnsPolicyBlocked,
+          allowlistBlocked: isAllowlistBlocked && !isDnsPolicyBlocked,
+          dnsError: !isDnsPolicyBlocked && (lower.includes('enotfound') || lower.includes('eai_again')),
           tlsError: lower.includes('tls') || lower.includes('cert'),
           robotsStatus: lower.includes('robots') ? 'blocked_403' : undefined,
           captchaOrAuthDetected: lower.includes('captcha') || lower.includes('auth'),
           reason: safeMsg,
         });
       }
+      emitProgress();
       if (isCancelledErr) {
         break;
       }
     }
   }
 
-  // Sweep expired open jobs after discovery (isolate single-job write failures so matching & alerts still run)
-  const allJobs = Array.from(jobsById.values());
-  const sweep = sweepExpiredJobs(allJobs, now);
+  // Skip expiry sweep, matching, alerts, and FCM dispatch if run was cancelled
   let sweepExpiredPersisted = 0;
-  for (const expiredJob of sweep.updated) {
-    if (!dryRun) {
-      try {
-        await repository.upsertJob(expiredJob, '');
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'unknown error';
-        bumpError(classifyScannerError(msg));
-        skippedSourceReasons.push({
-          sourceId: expiredJob.sourceId || 'sweep-expired',
-          reason: `Failed to persist expiry sweep for job ${expiredJob.id}: ${msg.slice(0, 140)}`,
-          classification: classifyScannerError(msg),
-        });
-        continue;
-      }
-    }
-    jobsById.set(expiredJob.id, expiredJob);
-    sweepExpiredPersisted++;
-  }
-  events.push(...sweep.events.filter((ev) => jobsById.get(ev.jobId)?.verificationStatus === 'Expired'));
-
-  // Generate traceable match records and deduplicated personalized daily alerts
   let alertsCreated = 0;
   let createdAlerts: DailyUserAlert[] = [];
   let matchRecords: MatchRecord[] = [];
@@ -2397,38 +2837,78 @@ export async function runDiscoveryPipeline(
     statusChanges: 0,
     duplicatesPrevented: 0,
   };
-  const saveWithCreated =
-    'saveUserAlertsWithCreated' in repository &&
-    typeof (repository as { saveUserAlertsWithCreated?: unknown }).saveUserAlertsWithCreated === 'function'
-      ? (
-          repository as {
-            saveUserAlertsWithCreated: (
-              alerts: DailyUserAlert[]
-            ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
-          }
-        ).saveUserAlertsWithCreated.bind(repository)
-      : null;
 
-  if (repository.listRegisteredUsers) {
-    const users = await repository.listRegisteredUsers();
-    const currentJobs = Array.from(jobsById.values());
-    matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
-    const generated = generateDailyUserAlerts(users, currentJobs, events, now);
-    alertStats = generated.stats;
-
-    if (dryRun) {
-      alertsCreated = 0;
-      createdAlerts = generated.alerts;
-    } else if (saveWithCreated) {
-      const persisted = await saveWithCreated(generated.alerts);
-      alertsCreated = persisted.savedCount;
-      createdAlerts = persisted.createdAlerts;
-    } else if (repository.saveUserAlerts) {
-      alertsCreated = await repository.saveUserAlerts(generated.alerts);
+  if (!cancelled) {
+    // Check ownership right before expiry sweep / alert generation
+    try {
+      await assertActiveExecution();
+    } catch (guardErr) {
+      cancelled = true;
+      lastErrorSummary = redactSensitiveText(
+        guardErr instanceof Error ? guardErr.message : 'Execution cancelled before finalization.',
+        240
+      );
     }
+  }
 
-    if (options.fcmDispatcher && createdAlerts.length > 0) {
-      fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+  if (!cancelled) {
+    // Sweep expired open jobs after discovery (isolate single-job write failures so matching & alerts still run)
+    const allJobs = Array.from(jobsById.values());
+    const sweep = sweepExpiredJobs(allJobs, now);
+    for (const expiredJob of sweep.updated) {
+      if (!dryRun) {
+        try {
+          await repository.upsertJob(expiredJob, '');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'unknown error';
+          bumpError(classifyScannerError(msg));
+          skippedSourceReasons.push({
+            sourceId: expiredJob.sourceId || 'sweep-expired',
+            reason: `Failed to persist expiry sweep for job ${expiredJob.id}: ${msg.slice(0, 140)}`,
+            classification: classifyScannerError(msg),
+          });
+          continue;
+        }
+      }
+      jobsById.set(expiredJob.id, expiredJob);
+      sweepExpiredPersisted++;
+    }
+    events.push(...sweep.events.filter((ev) => jobsById.get(ev.jobId)?.verificationStatus === 'Expired'));
+
+    // Generate traceable match records and deduplicated personalized daily alerts
+    const saveWithCreated =
+      'saveUserAlertsWithCreated' in repository &&
+      typeof (repository as { saveUserAlertsWithCreated?: unknown }).saveUserAlertsWithCreated === 'function'
+        ? (
+            repository as {
+              saveUserAlertsWithCreated: (
+                alerts: DailyUserAlert[]
+              ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
+            }
+          ).saveUserAlertsWithCreated.bind(repository)
+        : null;
+
+    if (repository.listRegisteredUsers) {
+      const users = await repository.listRegisteredUsers();
+      const currentJobs = Array.from(jobsById.values());
+      matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
+      const generated = generateDailyUserAlerts(users, currentJobs, events, now);
+      alertStats = generated.stats;
+
+      if (dryRun) {
+        alertsCreated = 0;
+        createdAlerts = generated.alerts;
+      } else if (saveWithCreated) {
+        const persisted = await saveWithCreated(generated.alerts);
+        alertsCreated = persisted.savedCount;
+        createdAlerts = persisted.createdAlerts;
+      } else if (repository.saveUserAlerts) {
+        alertsCreated = await repository.saveUserAlerts(generated.alerts);
+      }
+
+      if (options.fcmDispatcher && createdAlerts.length > 0) {
+        fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+      }
     }
   }
 
@@ -2438,14 +2918,62 @@ export async function runDiscoveryPipeline(
   const sourcesSucceeded = runs.filter((r) => r.status === 'success' || r.status === 'partial').length;
   const sourcesFailed = runs.filter((r) => r.status === 'failed' || r.status === 'blocked_access').length;
   const deferredUrlsCount = Array.from(deferredCountBySource.values()).reduce((sum, n) => sum + n, 0);
-  const executionStatus: ScanExecutionStatus = cancelled
-    ? 'cancelled'
-    : sourcesAttempted > 0 && sourcesSucceeded === 0 && sourcesFailed > 0
-    ? 'failed'
-    : sourcesFailed > 0 || runs.some((r) => r.status === 'partial')
-    ? 'partial'
-    : 'success';
 
+  const computeExecutionStatus = (): ScanExecutionStatus =>
+    cancelled
+      ? 'cancelled'
+      : sourcesAttempted > 0 && sourcesSucceeded === 0 && sourcesFailed > 0
+      ? 'failed'
+      : sourcesFailed > 0 ||
+        runs.some((r) => r.status === 'partial') ||
+        healthPersistenceFailed ||
+        summaryPersistenceFailed
+      ? 'partial'
+      : 'success';
+
+  if (!dryRun && repository.saveExecutionSummary) {
+    const errorCategories: Record<string, number> = {};
+    for (const [key, count] of Object.entries(errorClassifications)) {
+      if (typeof count === 'number' && count > 0) errorCategories[key] = count;
+    }
+    try {
+      await repository.saveExecutionSummary({
+        executionId,
+        trigger,
+        startedAt,
+        completedAt,
+        durationMs: Math.max(0, Date.now() - wallStartMs),
+        status: computeExecutionStatus(),
+        sourcesTotal: sources.length,
+        sourcesAttempted,
+        sourcesSucceeded,
+        sourcesFailed,
+        sourcesSkipped,
+        deferredUrlsCount,
+        ...(deferredQueueTruncatedCount > 0 ? { deferredQueueTruncatedCount } : {}),
+        newJobs,
+        verifiedJobs,
+        pendingJobs,
+        updatedJobs,
+        duplicatesSkipped,
+        retriesTotal,
+        errorCategories,
+        ...(lastErrorSummary ? { lastErrorSummary } : {}),
+        ...(options.lockOwnerId ? { lockOwnerId: options.lockOwnerId } : {}),
+        ...(options.fencingToken !== undefined ? { fencingToken: options.fencingToken } : {}),
+        ...(healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
+        schedulerActive: false,
+        autoPublishAllowed: false,
+      });
+    } catch (sumErr) {
+      summaryPersistenceFailed = true;
+      const msg = sumErr instanceof Error ? sumErr.message : 'execution summary persist failed';
+      bumpError(classifyScannerError(msg));
+      lastErrorSummary = redactSensitiveText(msg, 240);
+    }
+  }
+
+  const executionStatus = computeExecutionStatus();
   const summary: PipelineSummary = {
     executionId,
     status: executionStatus,
@@ -2460,6 +2988,9 @@ export async function runDiscoveryPipeline(
     sourcesFailed,
     sourcesSkipped,
     deferredUrlsCount,
+    deferredQueueTruncatedCount,
+    healthPersistenceFailed,
+    summaryPersistenceFailed,
     skippedSourceReasons,
     fetchesSucceeded,
     fetchesFailed,
@@ -2496,43 +3027,7 @@ export async function runDiscoveryPipeline(
     autoPublishAllowed: false,
   };
 
-  if (!dryRun && repository.saveExecutionSummary) {
-    const errorCategories: Record<string, number> = {};
-    for (const [key, count] of Object.entries(errorClassifications)) {
-      if (typeof count === 'number' && count > 0) errorCategories[key] = count;
-    }
-    try {
-      await repository.saveExecutionSummary({
-        executionId: summary.executionId,
-        trigger,
-        startedAt: summary.startedAt,
-        completedAt: summary.completedAt,
-        durationMs: summary.durationMs,
-        status: summary.status,
-        sourcesTotal: sources.length,
-        sourcesAttempted: summary.sourcesAttempted,
-        sourcesSucceeded: summary.sourcesSucceeded,
-        sourcesFailed: summary.sourcesFailed,
-        sourcesSkipped: summary.sourcesSkipped,
-        deferredUrlsCount: summary.deferredUrlsCount,
-        newJobs: summary.newJobs,
-        verifiedJobs: summary.verifiedJobs,
-        pendingJobs: summary.pendingJobs,
-        updatedJobs: summary.updatedJobs,
-        duplicatesSkipped: summary.duplicatesSkipped,
-        retriesTotal: summary.retriesTotal,
-        errorCategories,
-        ...(lastErrorSummary ? { lastErrorSummary } : {}),
-        ...(options.lockOwnerId ? { lockOwnerId: options.lockOwnerId } : {}),
-        schedulerActive: false,
-        autoPublishAllowed: false,
-      });
-    } catch {
-      // Do not discard completed scan summary if history write fails transiently
-    }
-  }
-
-  if (options.onAlertsSaved) {
+  if (!cancelled && options.onAlertsSaved) {
     await options.onAlertsSaved(createdAlerts, summary);
   }
 
