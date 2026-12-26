@@ -22,14 +22,20 @@ import { createEmptyProfile } from '../../src/data/indianStates';
 import type { JobNotification, StudentProfile } from '../../src/types';
 import {
   SCANNER_CONFIG,
+  type AcquireLockResult,
   type AmendmentRecord,
   type DailyUserAlert,
   type OriginalJobSnapshot,
   type RegisteredUserRecord,
+  type ReleaseLockResult,
+  type ScanExecutionLock,
+  type ScanExecutionSummaryRecord,
   type ScannerRepository,
   type ScanRunRecord,
   type ScanSourceRecord,
 } from './scannerConfig';
+import { computeBackoffDelayMs, redactSensitiveText } from './retryPolicy';
+import type { SourceHealthSnapshot } from './sourceHealth';
 import { getOfficialScanSources } from './sourceRegistry';
 
 /**
@@ -80,9 +86,19 @@ export interface FirestoreWriteBatchLike {
   commit(): Promise<unknown>;
 }
 
+export interface FirestoreTransactionLike {
+  get(ref: FirestoreDocRefLike): Promise<FirestoreDocSnapshotLike>;
+  set(ref: FirestoreDocRefLike, data: Record<string, unknown>, options?: { merge?: boolean }): FirestoreTransactionLike;
+  create(ref: FirestoreDocRefLike, data: Record<string, unknown>): FirestoreTransactionLike;
+  update(ref: FirestoreDocRefLike, data: Record<string, unknown>): FirestoreTransactionLike;
+  delete(ref: FirestoreDocRefLike): FirestoreTransactionLike;
+}
+
 export interface FirestoreLikeClient {
   collection(path: string): FirestoreCollectionRefLike;
   batch(): FirestoreWriteBatchLike;
+  /** Optional Admin SDK transaction method for strictly atomic lock compare-and-swap. */
+  runTransaction?<T>(updateFunction: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
 }
 
 export interface TimestampFactory {
@@ -97,6 +113,9 @@ export interface FirestoreRepositoryOptions {
   onlyAutomatableFallback?: boolean;
   maxRetries?: number;
   baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  jitterRatio?: number;
+  randomFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
 }
 
@@ -273,6 +292,9 @@ export class FirestoreScannerRepository implements ScannerRepository {
   private readonly onlyAutomatableFallback: boolean;
   private readonly maxRetries: number;
   private readonly baseBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly jitterRatio: number;
+  private readonly randomFn?: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private _lastUsersTruncated = false;
 
@@ -287,6 +309,9 @@ export class FirestoreScannerRepository implements ScannerRepository {
     this.onlyAutomatableFallback = options?.onlyAutomatableFallback ?? true;
     this.maxRetries = Math.max(0, Math.min(options?.maxRetries ?? 2, 5));
     this.baseBackoffMs = Math.max(0, options?.baseBackoffMs ?? 250);
+    this.maxBackoffMs = Math.max(this.baseBackoffMs, options?.maxBackoffMs ?? 10_000);
+    this.jitterRatio = Math.max(0, Math.min(options?.jitterRatio ?? SCANNER_CONFIG.automation.jitterRatio, 0.5));
+    this.randomFn = options?.randomFn;
     this.sleepFn =
       options?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
@@ -305,7 +330,13 @@ export class FirestoreScannerRepository implements ScannerRepository {
         if (attempt >= this.maxRetries || !isTransientFirestoreError(err)) {
           throw err;
         }
-        const delay = this.baseBackoffMs * 2 ** attempt;
+        const delay = computeBackoffDelayMs({
+          attempt,
+          baseBackoffMs: this.baseBackoffMs,
+          maxBackoffMs: this.maxBackoffMs,
+          jitterRatio: this.jitterRatio,
+          randomFn: this.randomFn,
+        });
         if (delay > 0) await this.sleepFn(delay);
       }
     }
@@ -627,5 +658,394 @@ export class FirestoreScannerRepository implements ScannerRepository {
       deleted += chunk.length;
     }
     return deleted;
+  }
+
+  private sanitizeDocId(rawId: string, prefix: string): string {
+    const cleaned = rawId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+    if (!cleaned) {
+      return `${prefix}-${createHash('sha256').update(rawId).digest('hex').slice(0, 16)}`;
+    }
+    return cleaned;
+  }
+
+  // --- C1: Durable FIFO Deferred Detail URL Queue ---
+
+  async listDeferredDetailUrls(sourceId: string): Promise<string[]> {
+    const docId = this.sanitizeDocId(sourceId, 'src');
+    const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
+    const snap = await this.withRetry(() => ref.get());
+    if (!snap.exists) return [];
+    const rawUrls = snap.data()?.urls;
+    if (!Array.isArray(rawUrls)) return [];
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    for (const item of rawUrls) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      ordered.push(trimmed);
+      if (ordered.length >= SCANNER_CONFIG.automation.maxDeferredUrlsPerSource) break;
+    }
+    return ordered;
+  }
+
+  async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
+    const docId = this.sanitizeDocId(sourceId, 'src');
+    const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
+    const seen = new Set<string>();
+    const fifoUnique: string[] = [];
+    for (const item of urls) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      fifoUnique.push(trimmed);
+      if (fifoUnique.length >= SCANNER_CONFIG.automation.maxDeferredUrlsPerSource) break;
+    }
+    await this.withRetry(() =>
+      ref.set(
+        {
+          sourceId: sourceId.slice(0, 120),
+          urls: fifoUnique,
+          count: fifoUnique.length,
+          updatedAt: this.timestamps.now(),
+        },
+        { merge: false }
+      )
+    );
+  }
+
+  // --- C2: Distributed Execution Lock (Atomic Transaction + Safe Fallback) ---
+
+  private normalizeLockTtlMs(ttlMs: number): number {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      return SCANNER_CONFIG.automation.defaultLockTtlMs;
+    }
+    return Math.min(Math.max(Math.round(ttlMs), 1_000), 3_600_000);
+  }
+
+  private parseStoredLock(data: Record<string, unknown> | undefined): ScanExecutionLock | null {
+    if (!data || typeof data.ownerId !== 'string' || !data.ownerId) return null;
+    const expiresAtMs =
+      typeof data.expiresAtMs === 'number' && Number.isFinite(data.expiresAtMs)
+        ? data.expiresAtMs
+        : typeof data.expiresAt === 'string'
+        ? Date.parse(data.expiresAt)
+        : 0;
+    if (!Number.isFinite(expiresAtMs)) return null;
+    return {
+      lockKey: typeof data.lockKey === 'string' ? data.lockKey : '',
+      ownerId: data.ownerId,
+      acquiredAt: typeof data.acquiredAt === 'string' ? data.acquiredAt : timestampToIso(data.acquiredAt),
+      heartbeatAt: typeof data.heartbeatAt === 'string' ? data.heartbeatAt : timestampToIso(data.heartbeatAt),
+      expiresAt: typeof data.expiresAt === 'string' ? data.expiresAt : new Date(expiresAtMs).toISOString(),
+      expiresAtMs,
+    };
+  }
+
+  async acquireExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: Date
+  ): Promise<AcquireLockResult> {
+    const safeOwner = ownerId.trim().slice(0, 160);
+    if (!safeOwner) {
+      return { acquired: false, reason: 'error' };
+    }
+    const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const safeTtl = this.normalizeLockTtlMs(ttlMs);
+    const nowDate = now ?? this.timestamps.now().toDate();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
+    const expiresAtMs = nowMs + safeTtl;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+    const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
+
+    const buildLockDoc = (acquiredAtIso: string): ScanExecutionLock => ({
+      lockKey: safeKey,
+      ownerId: safeOwner,
+      acquiredAt: acquiredAtIso,
+      heartbeatAt: nowIso,
+      expiresAt: expiresAtIso,
+      expiresAtMs,
+    });
+
+    if (typeof this.db.runTransaction === 'function') {
+      return this.withRetry(() =>
+        this.db.runTransaction!(async (tx) => {
+          const snap = await tx.get(lockRef);
+          if (!snap.exists) {
+            const lock = buildLockDoc(nowIso);
+            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
+            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
+          }
+          const existing = this.parseStoredLock(snap.data());
+          if (!existing || existing.expiresAtMs <= nowMs) {
+            const lock = buildLockDoc(nowIso);
+            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
+            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: Boolean(existing) };
+          }
+          if (existing.ownerId === safeOwner) {
+            const lock = buildLockDoc(existing.acquiredAt || nowIso);
+            tx.set(lockRef, { ...lock, updatedAt: this.timestamps.fromDate(nowDate) });
+            return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
+          }
+          return {
+            acquired: false,
+            reason: 'already_held' as const,
+            existingOwnerId: existing.ownerId,
+            existingExpiresAt: existing.expiresAt,
+          };
+        })
+      );
+    }
+
+    // Fallback when Firestore client lacks runTransaction (e.g. minimal mock clients)
+    try {
+      const lock = buildLockDoc(nowIso);
+      await this.withRetry(() =>
+        lockRef.create({ ...lock, updatedAt: this.timestamps.fromDate(nowDate) })
+      );
+      return { acquired: true, ownerId: safeOwner, lock, recoveredExpiredLock: false };
+    } catch (err) {
+      if (!isAlreadyExistsError(err)) throw err;
+    }
+
+    const existingSnap = await this.withRetry(() => lockRef.get());
+    const existing = this.parseStoredLock(existingSnap.data());
+    if (existing && existing.expiresAtMs > nowMs && existing.ownerId !== safeOwner) {
+      return {
+        acquired: false,
+        reason: 'already_held',
+        existingOwnerId: existing.ownerId,
+        existingExpiresAt: existing.expiresAt,
+      };
+    }
+
+    const lock = buildLockDoc(existing?.ownerId === safeOwner ? existing.acquiredAt || nowIso : nowIso);
+    await this.withRetry(() =>
+      lockRef.set({ ...lock, updatedAt: this.timestamps.fromDate(nowDate) })
+    );
+    return {
+      acquired: true,
+      ownerId: safeOwner,
+      lock,
+      recoveredExpiredLock: Boolean(existing && existing.ownerId !== safeOwner),
+    };
+  }
+
+  async renewExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now?: Date
+  ): Promise<boolean> {
+    const safeOwner = ownerId.trim().slice(0, 160);
+    if (!safeOwner) return false;
+    const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const safeTtl = this.normalizeLockTtlMs(ttlMs);
+    const nowDate = now ?? this.timestamps.now().toDate();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
+    const expiresAtMs = nowMs + safeTtl;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+    const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
+
+    if (typeof this.db.runTransaction === 'function') {
+      return this.withRetry(() =>
+        this.db.runTransaction!(async (tx) => {
+          const snap = await tx.get(lockRef);
+          if (!snap.exists) return false;
+          const existing = this.parseStoredLock(snap.data());
+          if (!existing || existing.ownerId !== safeOwner) return false;
+          tx.set(lockRef, {
+            ...existing,
+            heartbeatAt: nowIso,
+            expiresAt: expiresAtIso,
+            expiresAtMs,
+            updatedAt: this.timestamps.fromDate(nowDate),
+          });
+          return true;
+        })
+      );
+    }
+
+    const snap = await this.withRetry(() => lockRef.get());
+    if (!snap.exists) return false;
+    const existing = this.parseStoredLock(snap.data());
+    if (!existing || existing.ownerId !== safeOwner) return false;
+    await this.withRetry(() =>
+      lockRef.set({
+        ...existing,
+        heartbeatAt: nowIso,
+        expiresAt: expiresAtIso,
+        expiresAtMs,
+        updatedAt: this.timestamps.fromDate(nowDate),
+      })
+    );
+    return true;
+  }
+
+  async releaseExecutionLock(lockKey: string, ownerId: string): Promise<ReleaseLockResult> {
+    const safeOwner = ownerId.trim().slice(0, 160);
+    const safeKey = this.sanitizeDocId(lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
+
+    if (typeof this.db.runTransaction === 'function') {
+      return this.withRetry(() =>
+        this.db.runTransaction!(async (tx) => {
+          const snap = await tx.get(lockRef);
+          if (!snap.exists) return { released: false, reason: 'not_found' as const };
+          const existing = this.parseStoredLock(snap.data());
+          if (!existing || existing.ownerId !== safeOwner) {
+            return { released: false, reason: 'not_owner' as const };
+          }
+          tx.delete(lockRef);
+          return { released: true };
+        })
+      );
+    }
+
+    const snap = await this.withRetry(() => lockRef.get());
+    if (!snap.exists) return { released: false, reason: 'not_found' };
+    const existing = this.parseStoredLock(snap.data());
+    if (!existing || existing.ownerId !== safeOwner) {
+      return { released: false, reason: 'not_owner' };
+    }
+    await this.withRetry(() => lockRef.delete());
+    return { released: true };
+  }
+
+  // --- C4: Execution-Level Scan History Summaries (Zero PII/Secrets) ---
+
+  async saveExecutionSummary(record: ScanExecutionSummaryRecord): Promise<void> {
+    const docId = this.sanitizeDocId(record.executionId, 'exec');
+    const ref = this.db.collection(this.cols.scanExecutions).doc(docId);
+    const safeErrorCategories: Record<string, number> = {};
+    for (const [key, value] of Object.entries(record.errorCategories ?? {})) {
+      const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+      if (safeKey && typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        safeErrorCategories[safeKey] = Math.floor(value);
+      }
+    }
+    const payload: Record<string, unknown> = {
+      executionId: record.executionId.slice(0, 128),
+      trigger: record.trigger,
+      startedAt: record.startedAt,
+      completedAt: record.completedAt,
+      durationMs: Math.max(0, Math.floor(record.durationMs)),
+      status: record.status,
+      sourcesTotal: Math.max(0, Math.floor(record.sourcesTotal)),
+      sourcesAttempted: Math.max(0, Math.floor(record.sourcesAttempted)),
+      sourcesSucceeded: Math.max(0, Math.floor(record.sourcesSucceeded)),
+      sourcesFailed: Math.max(0, Math.floor(record.sourcesFailed)),
+      sourcesSkipped: Math.max(0, Math.floor(record.sourcesSkipped)),
+      deferredUrlsCount: Math.max(0, Math.floor(record.deferredUrlsCount)),
+      newJobs: Math.max(0, Math.floor(record.newJobs)),
+      verifiedJobs: Math.max(0, Math.floor(record.verifiedJobs)),
+      pendingJobs: Math.max(0, Math.floor(record.pendingJobs)),
+      updatedJobs: Math.max(0, Math.floor(record.updatedJobs)),
+      duplicatesSkipped: Math.max(0, Math.floor(record.duplicatesSkipped)),
+      retriesTotal: Math.max(0, Math.floor(record.retriesTotal)),
+      errorCategories: safeErrorCategories,
+      ...(record.lastErrorSummary
+        ? { lastErrorSummary: redactSensitiveText(record.lastErrorSummary, 240) }
+        : {}),
+      ...(record.lockOwnerId ? { lockOwnerId: record.lockOwnerId.slice(0, 160) } : {}),
+      schedulerActive: false,
+      autoPublishAllowed: false,
+      recordedAt: this.timestamps.now(),
+    };
+    await this.withRetry(() => ref.set(payload));
+  }
+
+  async listExecutionSummaries(limit = 20): Promise<ScanExecutionSummaryRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
+    const snap = await this.withRetry(() =>
+      this.db
+        .collection(this.cols.scanExecutions)
+        .orderBy('startedAt', 'desc')
+        .limit(safeLimit)
+        .get()
+    );
+    return snap.docs
+      .map((doc) => doc.data() as unknown as ScanExecutionSummaryRecord)
+      .filter((rec) => Boolean(rec && typeof rec.executionId === 'string'));
+  }
+
+  // --- C5: Persisted Source Health Snapshots ---
+
+  async getSourceHealth(sourceId: string): Promise<SourceHealthSnapshot | null> {
+    const docId = this.sanitizeDocId(sourceId, 'src');
+    const snap = await this.withRetry(() =>
+      this.db.collection(this.cols.sourceHealth).doc(docId).get()
+    );
+    if (!snap.exists) return null;
+    const data = snap.data();
+    if (!data || typeof data.sourceId !== 'string' || typeof data.state !== 'string') return null;
+    return {
+      sourceId: data.sourceId,
+      state: data.state as SourceHealthSnapshot['state'],
+      lastCheckedAt: timestampToIso(data.lastCheckedAt),
+      lastHealthyAt: data.lastHealthyAt ? timestampToIso(data.lastHealthyAt) : null,
+      consecutiveFailures:
+        typeof data.consecutiveFailures === 'number' ? Math.max(0, Math.floor(data.consecutiveFailures)) : 0,
+      consecutiveTransientErrors:
+        typeof data.consecutiveTransientErrors === 'number'
+          ? Math.max(0, Math.floor(data.consecutiveTransientErrors))
+          : 0,
+      recommendDisableForReview: Boolean(data.recommendDisableForReview),
+      active: data.active !== false,
+      lastHttpStatus: typeof data.lastHttpStatus === 'number' ? data.lastHttpStatus : null,
+      lastReason: typeof data.lastReason === 'string' ? redactSensitiveText(data.lastReason, 240) : '',
+    };
+  }
+
+  async saveSourceHealth(snapshot: SourceHealthSnapshot): Promise<void> {
+    const docId = this.sanitizeDocId(snapshot.sourceId, 'src');
+    const ref = this.db.collection(this.cols.sourceHealth).doc(docId);
+    await this.withRetry(() =>
+      ref.set({
+        sourceId: snapshot.sourceId.slice(0, 120),
+        state: snapshot.state,
+        lastCheckedAt: snapshot.lastCheckedAt,
+        lastHealthyAt: snapshot.lastHealthyAt,
+        consecutiveFailures: Math.max(0, Math.floor(snapshot.consecutiveFailures)),
+        consecutiveTransientErrors: Math.max(0, Math.floor(snapshot.consecutiveTransientErrors)),
+        recommendDisableForReview: Boolean(snapshot.recommendDisableForReview),
+        active: Boolean(snapshot.active),
+        lastHttpStatus: snapshot.lastHttpStatus ?? null,
+        lastReason: redactSensitiveText(snapshot.lastReason ?? '', 240),
+        updatedAt: this.timestamps.now(),
+      })
+    );
+  }
+
+  async listSourceHealth(): Promise<SourceHealthSnapshot[]> {
+    const snap = await this.withRetry(() => this.db.collection(this.cols.sourceHealth).get());
+    const out: SourceHealthSnapshot[] = [];
+    for (const doc of snap.docs) {
+      const data = doc.data();
+      if (!data || typeof data.sourceId !== 'string' || typeof data.state !== 'string') continue;
+      out.push({
+        sourceId: data.sourceId,
+        state: data.state as SourceHealthSnapshot['state'],
+        lastCheckedAt: timestampToIso(data.lastCheckedAt),
+        lastHealthyAt: data.lastHealthyAt ? timestampToIso(data.lastHealthyAt) : null,
+        consecutiveFailures:
+          typeof data.consecutiveFailures === 'number' ? Math.max(0, Math.floor(data.consecutiveFailures)) : 0,
+        consecutiveTransientErrors:
+          typeof data.consecutiveTransientErrors === 'number'
+            ? Math.max(0, Math.floor(data.consecutiveTransientErrors))
+            : 0,
+        recommendDisableForReview: Boolean(data.recommendDisableForReview),
+        active: data.active !== false,
+        lastHttpStatus: typeof data.lastHttpStatus === 'number' ? data.lastHttpStatus : null,
+        lastReason: typeof data.lastReason === 'string' ? redactSensitiveText(data.lastReason, 240) : '',
+      });
+    }
+    return out;
   }
 }

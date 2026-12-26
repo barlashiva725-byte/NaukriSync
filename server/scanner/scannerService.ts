@@ -60,6 +60,7 @@ import {
   SCANNER_CONFIG,
   getApprovedHostnamesForSource,
   getMaxPdfPagesForSource,
+  type AcquireLockResult,
   type AmendmentRecord,
   type DailyUserAlert,
   type ExtractedNoticeCandidate,
@@ -68,10 +69,26 @@ import {
   type PdfCoverageSummary,
   type RawFeedItem,
   type RegisteredUserRecord,
+  type ReleaseLockResult,
+  type ScanExecutionLock,
+  type ScanExecutionStatus,
+  type ScanExecutionSummaryRecord,
   type ScannerRepository,
   type ScanRunRecord,
   type ScanSourceRecord,
 } from './scannerConfig';
+import {
+  classifyRetryability,
+  computeBackoffDelayMs,
+  parseRetryAfterMs,
+  redactSensitiveText,
+  sleepAbortable,
+} from './retryPolicy';
+import {
+  updateSourceHealthState,
+  type SourceHealthSnapshot,
+  type SourceRunOutcomeInput,
+} from './sourceHealth';
 import {
   reconcileCandidateWithExisting,
   sweepExpiredJobs,
@@ -148,6 +165,12 @@ const MAX_REDIRECTS = 3;
 export interface FetchWithRetryOptions {
   maxResponseBytes?: number;
   baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  jitterRatio?: number;
+  maxRetryAfterMs?: number;
+  signal?: AbortSignal;
+  randomFn?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
   /** Optional strict per-source exact hostname allowlist. */
   allowedHostnames?: ReadonlySet<string>;
   /** Optional compliance hook (robots.txt + per-destination-host rate limit) invoked before each request and redirect hop. */
@@ -164,6 +187,11 @@ async function fetchAndReadWithTimeout<T>(
   options?: FetchWithRetryOptions
 ): Promise<{ response: Response; body: T }> {
   const allowedHosts = options?.allowedHostnames;
+  if (options?.signal?.aborted) {
+    throw options.signal.reason instanceof Error
+      ? options.signal.reason
+      : new Error('EXECUTION_CANCELLED: aborted before fetch');
+  }
   if (!isAllowedOfficialUrl(url, allowedHosts)) {
     options?.onFetchResult?.(false, 'allowlist_blocked');
     throw new Error(`Blocked non-official or unsafe URL: ${url}`);
@@ -171,17 +199,45 @@ async function fetchAndReadWithTimeout<T>(
 
   const maxBytes = options?.maxResponseBytes ?? SCANNER_CONFIG.http.maxResponseBytes;
   const baseBackoffMs = options?.baseBackoffMs ?? SCANNER_CONFIG.http.baseBackoffMs;
+  const maxBackoffMs = options?.maxBackoffMs ?? SCANNER_CONFIG.automation.maxBackoffMs;
+  const maxRetryAfterMs = options?.maxRetryAfterMs ?? SCANNER_CONFIG.automation.maxRetryAfterMs;
+  const jitterRatio = options?.jitterRatio ?? SCANNER_CONFIG.automation.jitterRatio;
+  const sleep =
+    options?.sleepFn ?? ((ms: number) => sleepAbortable(ms, options?.signal));
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= SCANNER_CONFIG.http.maxRetries; attempt++) {
+    if (options?.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new Error('EXECUTION_CANCELLED: aborted during retry loop');
+    }
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${SCANNER_CONFIG.http.timeoutMs}ms`)), SCANNER_CONFIG.http.timeoutMs);
+    const onParentAbort = () => {
+      controller.abort(
+        options?.signal?.reason instanceof Error
+          ? options.signal.reason
+          : new Error('EXECUTION_CANCELLED: parent signal aborted')
+      );
+    };
+    options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(
+      () => controller.abort(new Error(`Request timed out after ${SCANNER_CONFIG.http.timeoutMs}ms`)),
+      SCANNER_CONFIG.http.timeoutMs
+    );
+    let retryAfterMs: number | null = null;
     try {
       let currentUrl = url;
       let response: Response | null = null;
       let redirectedTooMany = false;
 
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        if (options?.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new Error('EXECUTION_CANCELLED: parent signal aborted');
+        }
         if (!isAllowedOfficialUrl(currentUrl, allowedHosts)) {
           throw new Error(`Blocked unsafe redirect target: ${currentUrl}`);
         }
@@ -248,26 +304,45 @@ async function fetchAndReadWithTimeout<T>(
         options?.onFetchResult?.(response.ok, response.ok ? undefined : 'http_error');
         return { response, body };
       }
-      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-        throw new Error(`HTTP ${response.status} (non-retryable) for ${url}`);
+
+      const statusDecision = classifyRetryability({
+        httpStatus: response.status,
+        parentAborted: Boolean(options?.signal?.aborted),
+      });
+      if (!statusDecision.retryable) {
+        throw new Error(`HTTP ${response.status} (non-retryable: ${statusDecision.reason}) for ${url}`);
       }
+
+      retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), Date.now(), maxRetryAfterMs);
       lastError = new Error(`HTTP ${response.status} for ${url}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.startsWith('Blocked ') || msg.includes('non-retryable') || msg.includes('maxResponseBytes')) {
-        options?.onFetchResult?.(false, classifyScannerError(msg));
+      const decision = classifyRetryability({
+        error: err,
+        parentAborted: Boolean(options?.signal?.aborted),
+      });
+      if (!decision.retryable) {
+        options?.onFetchResult?.(false, classifyScannerError(err instanceof Error ? err.message : ''));
         throw err;
       }
       lastError = err;
     } finally {
       clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onParentAbort);
     }
 
     if (attempt < SCANNER_CONFIG.http.maxRetries) {
       options?.onRetry?.();
-      const delay = baseBackoffMs * 2 ** attempt;
+      const delay = computeBackoffDelayMs({
+        attempt,
+        baseBackoffMs,
+        maxBackoffMs,
+        jitterRatio,
+        retryAfterMs,
+        maxRetryAfterMs,
+        randomFn: options?.randomFn,
+      });
       if (delay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        await sleep(delay);
       }
     }
   }
@@ -409,6 +484,9 @@ export class InMemoryScannerRepository implements ScannerRepository {
   public readonly originalSnapshots = new Map<string, OriginalJobSnapshot>();
   public readonly scanRuns: ScanRunRecord[] = [];
   public readonly deferredDetailUrls = new Map<string, string[]>();
+  public readonly executionLocks = new Map<string, ScanExecutionLock>();
+  public readonly executionSummaries: ScanExecutionSummaryRecord[] = [];
+  public readonly sourceHealth = new Map<string, SourceHealthSnapshot>();
   public readonly users: RegisteredUserRecord[];
   public readonly savedAlerts = new Map<string, DailyUserAlert>();
 
@@ -418,6 +496,7 @@ export class InMemoryScannerRepository implements ScannerRepository {
     users?: RegisteredUserRecord[];
     amendments?: AmendmentRecord[];
     originalSnapshots?: OriginalJobSnapshot[];
+    sourceHealth?: SourceHealthSnapshot[];
   }) {
     for (const job of seed?.jobs ?? []) {
       this.jobs.set(job.id, job);
@@ -430,6 +509,9 @@ export class InMemoryScannerRepository implements ScannerRepository {
     }
     for (const snap of seed?.originalSnapshots ?? []) {
       this.originalSnapshots.set(snap.jobId, snap);
+    }
+    for (const health of seed?.sourceHealth ?? []) {
+      this.sourceHealth.set(health.sourceId, { ...health });
     }
     this.users = (seed?.users ?? []).map((u) => ({
       ...u,
@@ -461,12 +543,118 @@ export class InMemoryScannerRepository implements ScannerRepository {
   }
 
   async saveDeferredDetailUrls(sourceId: string, urls: string[]): Promise<void> {
-    const unique = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean)));
+    const unique = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean))).slice(
+      0,
+      SCANNER_CONFIG.automation.maxDeferredUrlsPerSource
+    );
     if (unique.length === 0) {
       this.deferredDetailUrls.delete(sourceId);
     } else {
       this.deferredDetailUrls.set(sourceId, unique);
     }
+  }
+
+  async acquireExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now = new Date()
+  ): Promise<AcquireLockResult> {
+    const safeOwner = ownerId.trim();
+    if (!safeOwner) return { acquired: false, reason: 'error' };
+    const safeTtl = Math.min(Math.max(Math.round(ttlMs || SCANNER_CONFIG.automation.defaultLockTtlMs), 1_000), 3_600_000);
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const existing = this.executionLocks.get(lockKey);
+    if (existing && existing.expiresAtMs > nowMs && existing.ownerId !== safeOwner) {
+      return {
+        acquired: false,
+        reason: 'already_held',
+        existingOwnerId: existing.ownerId,
+        existingExpiresAt: existing.expiresAt,
+      };
+    }
+    const expiresAtMs = nowMs + safeTtl;
+    const lock: ScanExecutionLock = {
+      lockKey,
+      ownerId: safeOwner,
+      acquiredAt: existing?.ownerId === safeOwner ? existing.acquiredAt : nowIso,
+      heartbeatAt: nowIso,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      expiresAtMs,
+    };
+    this.executionLocks.set(lockKey, lock);
+    return {
+      acquired: true,
+      ownerId: safeOwner,
+      lock,
+      recoveredExpiredLock: Boolean(existing && existing.ownerId !== safeOwner),
+    };
+  }
+
+  async renewExecutionLock(
+    lockKey: string,
+    ownerId: string,
+    ttlMs: number,
+    now = new Date()
+  ): Promise<boolean> {
+    const existing = this.executionLocks.get(lockKey);
+    if (!existing || existing.ownerId !== ownerId.trim()) return false;
+    const safeTtl = Math.min(Math.max(Math.round(ttlMs || SCANNER_CONFIG.automation.defaultLockTtlMs), 1_000), 3_600_000);
+    const expiresAtMs = now.getTime() + safeTtl;
+    this.executionLocks.set(lockKey, {
+      ...existing,
+      heartbeatAt: now.toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      expiresAtMs,
+    });
+    return true;
+  }
+
+  async releaseExecutionLock(lockKey: string, ownerId: string): Promise<ReleaseLockResult> {
+    const existing = this.executionLocks.get(lockKey);
+    if (!existing) return { released: false, reason: 'not_found' };
+    if (existing.ownerId !== ownerId.trim()) return { released: false, reason: 'not_owner' };
+    this.executionLocks.delete(lockKey);
+    return { released: true };
+  }
+
+  async saveExecutionSummary(record: ScanExecutionSummaryRecord): Promise<void> {
+    const idx = this.executionSummaries.findIndex((r) => r.executionId === record.executionId);
+    const safeCopy: ScanExecutionSummaryRecord = {
+      ...record,
+      errorCategories: { ...record.errorCategories },
+      ...(record.lastErrorSummary ? { lastErrorSummary: redactSensitiveText(record.lastErrorSummary, 240) } : {}),
+      schedulerActive: false,
+      autoPublishAllowed: false,
+    };
+    if (idx >= 0) {
+      this.executionSummaries[idx] = safeCopy;
+    } else {
+      this.executionSummaries.push(safeCopy);
+    }
+  }
+
+  async listExecutionSummaries(limit = 20): Promise<ScanExecutionSummaryRecord[]> {
+    return [...this.executionSummaries]
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, Math.min(Math.max(Math.floor(limit), 1), 100));
+  }
+
+  async getSourceHealth(sourceId: string): Promise<SourceHealthSnapshot | null> {
+    const found = this.sourceHealth.get(sourceId);
+    return found ? { ...found } : null;
+  }
+
+  async saveSourceHealth(snapshot: SourceHealthSnapshot): Promise<void> {
+    this.sourceHealth.set(snapshot.sourceId, {
+      ...snapshot,
+      lastReason: redactSensitiveText(snapshot.lastReason ?? '', 240),
+    });
+  }
+
+  async listSourceHealth(): Promise<SourceHealthSnapshot[]> {
+    return Array.from(this.sourceHealth.values()).map((h) => ({ ...h }));
   }
 
   async listAmendments(): Promise<AmendmentRecord[]> {
@@ -640,6 +828,19 @@ export interface PipelineOptions {
   respectRobotsTxt?: boolean;
   minDelayBetweenSameDomainMs?: number;
   baseBackoffMs?: number;
+  maxBackoffMs?: number;
+  jitterRatio?: number;
+  maxRetryAfterMs?: number;
+  randomFn?: () => number;
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Optional cancellation signal propagated from Cloud Run timeout or SIGTERM. */
+  signal?: AbortSignal;
+  /** Optional caller-supplied executionId (for lock/history correlation). */
+  executionId?: string;
+  /** Optional trigger label stored in execution history summary. */
+  trigger?: ScanExecutionSummaryRecord['trigger'];
+  /** Optional lock owner ID stored in execution history summary. */
+  lockOwnerId?: string;
   now?: Date;
   maxDetailPagesPerRun?: number;
   geminiMaxConcurrent?: number;
@@ -647,6 +848,7 @@ export interface PipelineOptions {
   dryRun?: boolean;
   /** Optional FCM dispatcher invoked with newly created alerts (stays in dry-run unless explicitly enabled). */
   fcmDispatcher?: FcmNotificationDispatcher;
+  onSourceHealthUpdated?: (snapshot: SourceHealthSnapshot) => void;
   onAlertsSaved?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
 }
 
@@ -658,6 +860,8 @@ export interface SkippedSourceReason {
 
 export interface PipelineSummary {
   executionId: string;
+  status: ScanExecutionStatus;
+  cancelled: boolean;
   dryRun: boolean;
   startedAt: string;
   completedAt: string;
@@ -667,6 +871,7 @@ export interface PipelineSummary {
   sourcesSucceeded: number;
   sourcesFailed: number;
   sourcesSkipped: number;
+  deferredUrlsCount: number;
   skippedSourceReasons: SkippedSourceReason[];
   fetchesSucceeded: number;
   fetchesFailed: number;
@@ -694,11 +899,15 @@ export interface PipelineSummary {
   pendingAmendments: AmendmentRecord[];
   ambiguousAmendments: AmendmentRecord[];
   originalSnapshots: OriginalJobSnapshot[];
+  sourceHealthUpdates: SourceHealthSnapshot[];
+  schedulerActive: false;
+  autoPublishAllowed: false;
 }
 
 interface RobotsCheckResult {
   state: 'rules' | 'missing' | 'unavailable';
   rules: RobotsRules | null;
+  httpStatus?: number | null;
   reason?: string;
 }
 
@@ -706,7 +915,7 @@ async function fetchRobotsForOrigin(
   targetUrl: string,
   fetchFn: typeof fetch,
   allowedHostnames: ReadonlySet<string>,
-  baseBackoffMs?: number
+  retryOpts?: Pick<FetchWithRetryOptions, 'baseBackoffMs' | 'maxBackoffMs' | 'jitterRatio' | 'maxRetryAfterMs' | 'signal' | 'randomFn' | 'sleepFn'>
 ): Promise<RobotsCheckResult> {
   try {
     const parsed = new URL(targetUrl);
@@ -724,28 +933,43 @@ async function fetchRobotsForOrigin(
       (res) => readResponseTextCapped(res, 256 * 1024),
       {
         maxResponseBytes: 256 * 1024,
-        baseBackoffMs,
+        baseBackoffMs: retryOpts?.baseBackoffMs,
+        maxBackoffMs: retryOpts?.maxBackoffMs,
+        jitterRatio: retryOpts?.jitterRatio,
+        maxRetryAfterMs: retryOpts?.maxRetryAfterMs,
+        signal: retryOpts?.signal,
+        randomFn: retryOpts?.randomFn,
+        sleepFn: retryOpts?.sleepFn,
         allowedHostnames,
       }
     );
     // Explicitly no robots.txt published
     if (response.status === 404 || response.status === 410) {
-      return { state: 'missing', rules: null };
+      return { state: 'missing', rules: null, httpStatus: response.status };
     }
     // Fail closed on 401/403 or any non-2xx status
     if (!response.ok) {
       return {
         state: 'unavailable',
         rules: null,
+        httpStatus: response.status,
         reason: `robots.txt check returned HTTP ${response.status} for ${parsed.hostname}; refusing to crawl until retry succeeds.`,
       };
     }
     return {
       state: 'rules',
       rules: parseRobotsTxt(body),
+      httpStatus: response.status,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'unknown error';
+    if (
+      retryOpts?.signal?.aborted ||
+      msg.includes('EXECUTION_CANCELLED') ||
+      msg.includes('EXECUTION_TIMEOUT')
+    ) {
+      throw err;
+    }
     return {
       state: 'unavailable',
       rules: null,
@@ -766,14 +990,51 @@ export async function runDiscoveryPipeline(
   const now = options.now ?? new Date();
   const dryRun = Boolean(options.dryRun);
   const wallStartMs = Date.now();
-  const executionId = `exec-${now.getTime().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const executionId =
+    options.executionId?.trim() || `exec-${now.getTime().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const trigger = options.trigger ?? 'pipeline_direct';
   const today = getTodayIST(now);
   const startedAt = now.toISOString();
+  const retryOpts = {
+    baseBackoffMs: options.baseBackoffMs,
+    maxBackoffMs: options.maxBackoffMs,
+    jitterRatio: options.jitterRatio,
+    maxRetryAfterMs: options.maxRetryAfterMs,
+    signal: options.signal,
+    randomFn: options.randomFn,
+    sleepFn: options.sleepFn,
+  };
+  const sourceHealthUpdates: SourceHealthSnapshot[] = [];
+  const deferredCountBySource = new Map<string, number>();
+  let cancelled = false;
+  let lastErrorSummary = '';
+
   const recordRun = async (run: ScanRunRecord) => {
     if (!dryRun) {
       await repository.recordScanRun(run);
     }
     runs.push(run);
+  };
+  const recordSourceHealth = async (source: ScanSourceRecord, outcome: Omit<SourceRunOutcomeInput, 'sourceId' | 'observedAt'>) => {
+    try {
+      const previous = repository.getSourceHealth
+        ? await repository.getSourceHealth(source.sourceId)
+        : null;
+      const next = updateSourceHealthState(previous, {
+        sourceId: source.sourceId,
+        observedAt: new Date().toISOString(),
+        ...outcome,
+      });
+      sourceHealthUpdates.push(next);
+      if (!dryRun && repository.saveSourceHealth) {
+        await repository.saveSourceHealth(next);
+      }
+      options.onSourceHealthUpdated?.(next);
+    } catch (healthErr) {
+      const msg = healthErr instanceof Error ? healthErr.message : 'source health persist failed';
+      bumpError(classifyScannerError(msg));
+      lastErrorSummary = redactSensitiveText(msg, 240);
+    }
   };
   const enablePdfExtraction = options.enablePdfExtraction ?? true;
   const respectRobots = options.respectRobotsTxt ?? SCANNER_CONFIG.compliance.respectRobotsTxt;
@@ -846,7 +1107,7 @@ export async function runDiscoveryPipeline(
         if (!robotsCache.has(hostKey)) {
           robotsCache.set(
             hostKey,
-            await fetchRobotsForOrigin(url, sourceFetchFn, allowedHostnames, options.baseBackoffMs)
+            await fetchRobotsForOrigin(url, sourceFetchFn, allowedHostnames, retryOpts)
           );
         }
         const robotsResult = robotsCache.get(hostKey)!;
@@ -891,7 +1152,7 @@ export async function runDiscoveryPipeline(
           (res) => readResponseTextCapped(res, maxBytes),
           {
             maxResponseBytes: maxBytes,
-            baseBackoffMs: options.baseBackoffMs,
+            ...retryOpts,
             allowedHostnames,
             onRetry,
             onFetchResult,
@@ -1144,6 +1405,12 @@ export async function runDiscoveryPipeline(
   let duplicatesSkipped = 0;
 
   for (const source of sources) {
+    if (options.signal?.aborted) {
+      cancelled = true;
+      lastErrorSummary = 'Execution cancelled before starting remaining source(s).';
+      break;
+    }
+
     const runStartedAt = new Date().toISOString();
     const runId = `scan-${source.sourceId}-${Date.now().toString(36)}`;
     let resolvedAdapterId: string | undefined;
@@ -1170,6 +1437,11 @@ export async function runDiscoveryPipeline(
         errorMessage: reason,
       };
       await recordRun(run);
+      await recordSourceHealth(source, {
+        isInactive: !source.active,
+        isManualOnly: source.collectionMethod === 'Manual PDF Review',
+        reason,
+      });
       continue;
     }
 
@@ -1215,6 +1487,9 @@ export async function runDiscoveryPipeline(
       const priorDeferredUrls = repository.listDeferredDetailUrls
         ? await repository.listDeferredDetailUrls(source.sourceId)
         : [];
+      if (priorDeferredUrls.length > 0) {
+        deferredCountBySource.set(source.sourceId, priorDeferredUrls.length);
+      }
       const adapterCtx = createAdapterContext(allowedHosts, sourceFetchFn, priorDeferredUrls);
       const discovery = await adapter.discover(source, adapterCtx);
 
@@ -1240,6 +1515,19 @@ export async function runDiscoveryPipeline(
           errorMessage: discovery.policySkippedReason,
         };
         await recordRun(run);
+        const lowerPolicy = discovery.policySkippedReason.toLowerCase();
+        await recordSourceHealth(source, {
+          robotsStatus: lowerPolicy.includes('403')
+            ? 'blocked_403'
+            : lowerPolicy.includes('418')
+            ? 'blocked_418'
+            : lowerPolicy.includes('50')
+            ? 'server_error_5xx'
+            : lowerPolicy.includes('robots')
+            ? 'blocked_403'
+            : undefined,
+          reason: discovery.policySkippedReason,
+        });
         continue;
       }
 
@@ -1262,6 +1550,10 @@ export async function runDiscoveryPipeline(
           errorMessage: `Stopped cleanly due to ${discovery.blockedReason} (no bypass attempted).`,
         };
         await recordRun(run);
+        await recordSourceHealth(source, {
+          captchaOrAuthDetected: true,
+          reason: `Stopped cleanly due to ${discovery.blockedReason}.`,
+        });
         continue;
       }
 
@@ -1283,6 +1575,11 @@ export async function runDiscoveryPipeline(
           errorMessage: `Portal returned HTTP ${discovery.httpErrorStatus}.`,
         };
         await recordRun(run);
+        await recordSourceHealth(source, {
+          httpStatus: discovery.httpErrorStatus,
+          reason: `Portal returned HTTP ${discovery.httpErrorStatus}.`,
+        });
+        // Preserve prior deferred detail URLs on transient/failed discovery!
         continue;
       }
 
@@ -1292,8 +1589,11 @@ export async function runDiscoveryPipeline(
       srcDetailPagesFetched = discovery.detailPagesFetched;
       srcDeferredDetailUrls = discovery.deferredDetailUrls;
 
-      if (!dryRun && repository.saveDeferredDetailUrls) {
-        await repository.saveDeferredDetailUrls(source.sourceId, discovery.deferredDetailUrls ?? []);
+      if (!options.signal?.aborted) {
+        deferredCountBySource.set(source.sourceId, (discovery.deferredDetailUrls ?? []).length);
+        if (!dryRun && repository.saveDeferredDetailUrls) {
+          await repository.saveDeferredDetailUrls(source.sourceId, discovery.deferredDetailUrls ?? []);
+        }
       }
 
       // Phase 4.15 deterministic batch processing:
@@ -1358,7 +1658,7 @@ export async function runDiscoveryPipeline(
                 if (!robotsCache.has(hostKey)) {
                   robotsCache.set(
                     hostKey,
-                    await fetchRobotsForOrigin(pdfHopUrl, sourceFetchFn, allowedHosts, options.baseBackoffMs)
+                    await fetchRobotsForOrigin(pdfHopUrl, sourceFetchFn, allowedHosts, retryOpts)
                   );
                 }
                 const robotsResult = robotsCache.get(hostKey)!;
@@ -2003,16 +2303,31 @@ export async function runDiscoveryPipeline(
           : {}),
       };
       await recordRun(run);
+      await recordSourceHealth(source, {
+        listingStructureChanged: Boolean(discovery.layoutDrift),
+        noticesDiscovered: srcChecked,
+        httpStatus: 200,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected scanner error.';
-      bumpError(classifyScannerError(msg));
+      const safeMsg = redactSensitiveText(msg, 240);
+      lastErrorSummary = safeMsg;
+      const isCancelledErr =
+        Boolean(options.signal?.aborted) ||
+        msg.includes('EXECUTION_CANCELLED') ||
+        msg.includes('EXECUTION_TIMEOUT');
+      if (isCancelledErr) {
+        cancelled = true;
+      } else {
+        bumpError(classifyScannerError(msg));
+      }
       const run: ScanRunRecord = {
         runId,
         sourceId: source.sourceId,
         adapterId: resolvedAdapterId,
         startedAt: runStartedAt,
         completedAt: new Date().toISOString(),
-        status: srcNew + srcCorr > 0 ? 'partial' : 'failed',
+        status: isCancelledErr ? 'cancelled' : srcNew + srcCorr > 0 ? 'partial' : 'failed',
         noticesChecked: srcChecked,
         newNoticesFound: srcNew,
         corrigendaDetected: srcCorr,
@@ -2023,9 +2338,25 @@ export async function runDiscoveryPipeline(
         ...(srcDeferredDetailUrls && srcDeferredDetailUrls.length > 0
           ? { deferredDetailUrls: srcDeferredDetailUrls }
           : {}),
-        errorMessage: msg,
+        errorMessage: safeMsg,
       };
       await recordRun(run);
+      if (!isCancelledErr) {
+        const lower = msg.toLowerCase();
+        const httpMatch = msg.match(/\bHTTP\s+([45]\d{2})\b/i);
+        await recordSourceHealth(source, {
+          httpStatus: httpMatch ? Number(httpMatch[1]) : null,
+          timeoutError: lower.includes('timed out') || lower.includes('timeout'),
+          dnsError: lower.includes('blocked dns') || lower.includes('enotfound'),
+          tlsError: lower.includes('tls') || lower.includes('cert'),
+          robotsStatus: lower.includes('robots') ? 'blocked_403' : undefined,
+          captchaOrAuthDetected: lower.includes('captcha') || lower.includes('auth'),
+          reason: safeMsg,
+        });
+      }
+      if (isCancelledErr) {
+        break;
+      }
     }
   }
 
@@ -2106,9 +2437,19 @@ export async function runDiscoveryPipeline(
   const sourcesAttempted = runs.length - sourcesSkipped;
   const sourcesSucceeded = runs.filter((r) => r.status === 'success' || r.status === 'partial').length;
   const sourcesFailed = runs.filter((r) => r.status === 'failed' || r.status === 'blocked_access').length;
+  const deferredUrlsCount = Array.from(deferredCountBySource.values()).reduce((sum, n) => sum + n, 0);
+  const executionStatus: ScanExecutionStatus = cancelled
+    ? 'cancelled'
+    : sourcesAttempted > 0 && sourcesSucceeded === 0 && sourcesFailed > 0
+    ? 'failed'
+    : sourcesFailed > 0 || runs.some((r) => r.status === 'partial')
+    ? 'partial'
+    : 'success';
 
   const summary: PipelineSummary = {
     executionId,
+    status: executionStatus,
+    cancelled,
     dryRun,
     startedAt,
     completedAt,
@@ -2118,6 +2459,7 @@ export async function runDiscoveryPipeline(
     sourcesSucceeded,
     sourcesFailed,
     sourcesSkipped,
+    deferredUrlsCount,
     skippedSourceReasons,
     fetchesSucceeded,
     fetchesFailed,
@@ -2149,7 +2491,46 @@ export async function runDiscoveryPipeline(
       (a) => a.linkStatus === 'ambiguous_multiple_parents'
     ),
     originalSnapshots: Array.from(originalSnapshotMap.values()),
+    sourceHealthUpdates,
+    schedulerActive: false,
+    autoPublishAllowed: false,
   };
+
+  if (!dryRun && repository.saveExecutionSummary) {
+    const errorCategories: Record<string, number> = {};
+    for (const [key, count] of Object.entries(errorClassifications)) {
+      if (typeof count === 'number' && count > 0) errorCategories[key] = count;
+    }
+    try {
+      await repository.saveExecutionSummary({
+        executionId: summary.executionId,
+        trigger,
+        startedAt: summary.startedAt,
+        completedAt: summary.completedAt,
+        durationMs: summary.durationMs,
+        status: summary.status,
+        sourcesTotal: sources.length,
+        sourcesAttempted: summary.sourcesAttempted,
+        sourcesSucceeded: summary.sourcesSucceeded,
+        sourcesFailed: summary.sourcesFailed,
+        sourcesSkipped: summary.sourcesSkipped,
+        deferredUrlsCount: summary.deferredUrlsCount,
+        newJobs: summary.newJobs,
+        verifiedJobs: summary.verifiedJobs,
+        pendingJobs: summary.pendingJobs,
+        updatedJobs: summary.updatedJobs,
+        duplicatesSkipped: summary.duplicatesSkipped,
+        retriesTotal: summary.retriesTotal,
+        errorCategories,
+        ...(lastErrorSummary ? { lastErrorSummary } : {}),
+        ...(options.lockOwnerId ? { lockOwnerId: options.lockOwnerId } : {}),
+        schedulerActive: false,
+        autoPublishAllowed: false,
+      });
+    } catch {
+      // Do not discard completed scan summary if history write fails transiently
+    }
+  }
 
   if (options.onAlertsSaved) {
     await options.onAlertsSaved(createdAlerts, summary);

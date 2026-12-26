@@ -33,6 +33,9 @@ export interface CloudRunServerConfig {
   port?: number;
   minIntervalBetweenRunsMs?: number;
   maxRunDurationMs?: number;
+  lockKey?: string;
+  lockTtlMs?: number;
+  instanceId?: string;
   shutdownTimeoutMs?: number;
   log?: (entry: StructuredLogEntry) => void;
 }
@@ -64,6 +67,9 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       fetchFn: config.fetchFn,
       minIntervalBetweenRunsMs: config.minIntervalBetweenRunsMs,
       maxRunDurationMs: config.maxRunDurationMs,
+      lockKey: config.lockKey,
+      lockTtlMs: config.lockTtlMs,
+      instanceId: config.instanceId,
       log: config.log,
       getSources: async ({ onlyAutomatable }) => {
         const { sources } = await resolvePipelineSources(config.repository, {

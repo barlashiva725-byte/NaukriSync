@@ -14,6 +14,7 @@
 
 import { OFFICIAL_SOURCES } from '../../src/data/officialSources';
 import type { DataVerificationStatus, JobNotification, StudentProfile } from '../../src/types';
+import type { SourceHealthSnapshot } from './sourceHealth';
 
 export const SCANNER_CONFIG = {
   deploymentStatus: 'CORE_PIPELINE_READY_NOT_DEPLOYED' as const,
@@ -26,10 +27,24 @@ export const SCANNER_CONFIG = {
     scanRuns: 'scanRuns',
     scanAmendments: 'scanAmendments',
     scanOriginalSnapshots: 'scanOriginalSnapshots',
+    scanDeferredUrls: 'scanDeferredUrls',
+    scanExecutionLocks: 'scanExecutionLocks',
+    scanExecutions: 'scanExecutions',
+    sourceHealth: 'sourceHealth',
     users: 'users',
     notificationsSubcollection: 'notifications',
     trackedJobsSubcollection: 'trackedJobs',
     fcmTokensSubcollection: 'fcmTokens',
+  },
+  automation: {
+    schedulerActive: false as const,
+    autoPublishAllowed: false as const,
+    defaultLockKey: 'daily-discovery',
+    defaultLockTtlMs: 600_000, // 10 minutes bounded lease
+    maxDeferredUrlsPerSource: 200,
+    maxBackoffMs: 30_000,
+    maxRetryAfterMs: 60_000,
+    jitterRatio: 0.25,
   },
   http: {
     userAgent: 'NaukriSync-OfficialNoticeChecker/1.0 (+contact-email-required)',
@@ -199,7 +214,7 @@ export interface ScanRunRecord {
   sourceId: string;
   startedAt: string;
   completedAt: string;
-  status: 'success' | 'partial' | 'failed' | 'skipped_policy' | 'blocked_access';
+  status: 'success' | 'partial' | 'failed' | 'skipped_policy' | 'blocked_access' | 'cancelled';
   noticesChecked: number;
   newNoticesFound: number;
   corrigendaDetected: number;
@@ -213,6 +228,58 @@ export interface ScanRunRecord {
   detailPagesFetched?: number;
   deferredDetailUrls?: string[];
   errorMessage?: string;
+}
+
+export interface ScanExecutionLock {
+  lockKey: string;
+  ownerId: string;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+  expiresAtMs: number;
+}
+
+export interface AcquireLockResult {
+  acquired: boolean;
+  ownerId?: string;
+  lock?: ScanExecutionLock;
+  recoveredExpiredLock?: boolean;
+  existingOwnerId?: string;
+  existingExpiresAt?: string;
+  reason?: 'already_held' | 'error';
+}
+
+export interface ReleaseLockResult {
+  released: boolean;
+  reason?: 'not_found' | 'not_owner';
+}
+
+export type ScanExecutionStatus = 'success' | 'partial' | 'failed' | 'cancelled';
+
+export interface ScanExecutionSummaryRecord {
+  executionId: string;
+  trigger: 'scheduled_http' | 'manual_local' | 'pipeline_direct';
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  status: ScanExecutionStatus;
+  sourcesTotal: number;
+  sourcesAttempted: number;
+  sourcesSucceeded: number;
+  sourcesFailed: number;
+  sourcesSkipped: number;
+  deferredUrlsCount: number;
+  newJobs: number;
+  verifiedJobs: number;
+  pendingJobs: number;
+  updatedJobs: number;
+  duplicatesSkipped: number;
+  retriesTotal: number;
+  errorCategories: Record<string, number>;
+  lastErrorSummary?: string;
+  lockOwnerId?: string;
+  schedulerActive: false;
+  autoPublishAllowed: false;
 }
 
 export type FieldConfidence = 'high' | 'medium' | 'low';
@@ -491,4 +558,15 @@ export interface ScannerRepository {
   /** Optional persistent queue for two-hop detail URLs deferred beyond per-run cap. */
   listDeferredDetailUrls?(sourceId: string): Promise<string[]>;
   saveDeferredDetailUrls?(sourceId: string, urls: string[]): Promise<void>;
+  /** Optional distributed execution lock preventing overlapping daily scan runs. */
+  acquireExecutionLock?(lockKey: string, ownerId: string, ttlMs: number, now?: Date): Promise<AcquireLockResult>;
+  renewExecutionLock?(lockKey: string, ownerId: string, ttlMs: number, now?: Date): Promise<boolean>;
+  releaseExecutionLock?(lockKey: string, ownerId: string): Promise<ReleaseLockResult>;
+  /** Optional execution-level scan history summary persistence (zero PII/secrets). */
+  saveExecutionSummary?(record: ScanExecutionSummaryRecord): Promise<void>;
+  listExecutionSummaries?(limit?: number): Promise<ScanExecutionSummaryRecord[]>;
+  /** Optional persisted per-source health state snapshots. */
+  getSourceHealth?(sourceId: string): Promise<SourceHealthSnapshot | null>;
+  saveSourceHealth?(snapshot: SourceHealthSnapshot): Promise<void>;
+  listSourceHealth?(): Promise<SourceHealthSnapshot[]>;
 }
