@@ -608,8 +608,20 @@ export const sebiAdapter: SourceAdapter = {
     let detailPagesFetched = 0;
     const deferredDetailUrls: string[] = [];
     const deferredSeen = new Set<string>();
+    const normalizeDeferredUrlKey = (rawUrl: string): string => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return '';
+      try {
+        const parsed = new URL(trimmed);
+        const origin = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}`;
+        const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+        return `${origin}${pathname}${parsed.search}${parsed.hash}`;
+      } catch {
+        return trimmed.toLowerCase().replace(/\/+$/, '');
+      }
+    };
     const enqueueDeferred = (url: string) => {
-      const k = url.trim().toLowerCase().replace(/\/+$/, '');
+      const k = normalizeDeferredUrlKey(url);
       if (k && !deferredSeen.has(k)) {
         deferredSeen.add(k);
         deferredDetailUrls.push(url);
@@ -623,7 +635,7 @@ export const sebiAdapter: SourceAdapter = {
     // Prioritize resumed deferred detail URLs in exact FIFO queue order
     const resumeRank = new Map<string, number>();
     (ctx.resumeDeferredUrls ?? []).forEach((u, idx) => {
-      const k = u.trim().toLowerCase().replace(/\/+$/, '');
+      const k = normalizeDeferredUrlKey(u);
       if (k && !resumeRank.has(k)) resumeRank.set(k, idx);
     });
     const orderedRows =
@@ -631,13 +643,13 @@ export const sebiAdapter: SourceAdapter = {
         ? rows
         : [
             ...rows
-              .filter((r) => resumeRank.has(r.detailUrl.trim().toLowerCase().replace(/\/+$/, '')))
+              .filter((r) => resumeRank.has(normalizeDeferredUrlKey(r.detailUrl)))
               .sort(
                 (a, b) =>
-                  (resumeRank.get(a.detailUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER) -
-                  (resumeRank.get(b.detailUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER)
+                  (resumeRank.get(normalizeDeferredUrlKey(a.detailUrl)) ?? Number.MAX_SAFE_INTEGER) -
+                  (resumeRank.get(normalizeDeferredUrlKey(b.detailUrl)) ?? Number.MAX_SAFE_INTEGER)
               ),
-            ...rows.filter((r) => !resumeRank.has(r.detailUrl.trim().toLowerCase().replace(/\/+$/, ''))),
+            ...rows.filter((r) => !resumeRank.has(normalizeDeferredUrlKey(r.detailUrl))),
           ];
 
     const isTransientStatus = (status: number) =>
@@ -1135,9 +1147,21 @@ export const ongcAdapter: SourceAdapter = {
     let detailPagesFetched = 0;
     const deferredDetailUrls: string[] = [];
     const deferredSeen = new Set<string>();
+    const normalizeDeferredUrlKey = (rawUrl: string): string => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return '';
+      try {
+        const parsed = new URL(trimmed);
+        const origin = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}`;
+        const pathname = parsed.pathname.toLowerCase().replace(/\/+$/, '');
+        return `${origin}${pathname}${parsed.search}${parsed.hash}`;
+      } catch {
+        return trimmed.toLowerCase().replace(/\/+$/, '');
+      }
+    };
     const enqueueDeferred = (url: string) => {
-      const k = url.trim().toLowerCase();
-      if (!deferredSeen.has(k)) {
+      const k = normalizeDeferredUrlKey(url);
+      if (k && !deferredSeen.has(k)) {
         deferredSeen.add(k);
         deferredDetailUrls.push(url);
       }
@@ -1147,7 +1171,7 @@ export const ongcAdapter: SourceAdapter = {
     // Prioritize resumed deferred detail URLs in exact FIFO queue order to avoid starving tail entries
     const resumeRank = new Map<string, number>();
     (ctx.resumeDeferredUrls ?? []).forEach((u, idx) => {
-      const k = u.trim().toLowerCase();
+      const k = normalizeDeferredUrlKey(u);
       if (k && !resumeRank.has(k)) resumeRank.set(k, idx);
     });
     const orderedEntries =
@@ -1155,13 +1179,13 @@ export const ongcAdapter: SourceAdapter = {
         ? entries
         : [
             ...entries
-              .filter((e) => !e.isDirectPdf && resumeRank.has(e.targetUrl.trim().toLowerCase()))
+              .filter((e) => !e.isDirectPdf && resumeRank.has(normalizeDeferredUrlKey(e.targetUrl)))
               .sort(
                 (a, b) =>
-                  (resumeRank.get(a.targetUrl.trim().toLowerCase()) ?? Number.MAX_SAFE_INTEGER) -
-                  (resumeRank.get(b.targetUrl.trim().toLowerCase()) ?? Number.MAX_SAFE_INTEGER)
+                  (resumeRank.get(normalizeDeferredUrlKey(a.targetUrl)) ?? Number.MAX_SAFE_INTEGER) -
+                  (resumeRank.get(normalizeDeferredUrlKey(b.targetUrl)) ?? Number.MAX_SAFE_INTEGER)
               ),
-            ...entries.filter((e) => e.isDirectPdf || !resumeRank.has(e.targetUrl.trim().toLowerCase())),
+            ...entries.filter((e) => e.isDirectPdf || !resumeRank.has(normalizeDeferredUrlKey(e.targetUrl))),
           ];
 
     const succeededDetailUrls: string[] = [];

@@ -45,6 +45,7 @@ import {
 import type { FcmDeliveryReport, FcmNotificationDispatcher } from './fcmDelivery';
 import { resolveSourceAdapter, type AdapterExecutionContext } from './adapters';
 import {
+  buildDailyDigestsForUsers,
   generateDailyUserAlerts,
   generateMatchRecords,
   type AlertGenerationStats,
@@ -62,7 +63,13 @@ import {
   getMaxPdfPagesForSource,
   type AcquireLockResult,
   type AmendmentRecord,
+  type DailyDigestSummary,
   type DailyUserAlert,
+  type NotificationDeliveryChannel,
+  type NotificationDeliveryStatus,
+  type NotificationDeliveryStatusUpdate,
+  type NotificationLedgerRecord,
+  type NotificationLedgerUpdate,
   type DeferredUrlEntry,
   type DeferredUrlQueueSaveResult,
   type ExecutionCooldownState,
@@ -509,6 +516,7 @@ export class InMemoryScannerRepository implements ScannerRepository {
   public readonly sourceHealth = new Map<string, SourceHealthSnapshot>();
   public readonly users: RegisteredUserRecord[];
   public readonly savedAlerts = new Map<string, DailyUserAlert>();
+  public readonly notificationLedger = new Map<string, NotificationLedgerRecord>();
 
   constructor(seed?: {
     jobs?: JobNotification[];
@@ -833,25 +841,227 @@ export class InMemoryScannerRepository implements ScannerRepository {
 
   async saveUserAlertsWithCreated(
     alerts: DailyUserAlert[]
-  ): Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }> {
+  ): Promise<{ savedCount: number; createdAlerts: DailyUserAlert[]; failedAlertIds?: string[] }> {
+    const safeIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
     const createdAlerts: DailyUserAlert[] = [];
+    const failedAlertIds: string[] = [];
     const usersById = new Map(this.users.map((u) => [u.uid, u]));
     for (const alert of alerts) {
-      if (this.savedAlerts.has(alert.id)) continue;
-      this.savedAlerts.set(alert.id, alert);
+      if (alert.isDemo) continue;
+      if (!safeIdRe.test(alert.userId) || !safeIdRe.test(alert.id)) {
+        failedAlertIds.push(alert.id || 'unknown');
+        continue;
+      }
+      const key = `${alert.userId}:${alert.id}`;
+      if (this.savedAlerts.has(key)) continue;
+      const stored: DailyUserAlert = {
+        ...alert,
+        read: false,
+        deliveryStatus: alert.deliveryStatus ?? 'pending',
+        deliveryAttempts: alert.deliveryAttempts ?? 0,
+      };
+      this.savedAlerts.set(key, stored);
       const user = usersById.get(alert.userId);
       if (user) {
         if (!user.existingAlertIds) user.existingAlertIds = new Set();
         user.existingAlertIds.add(alert.id);
       }
-      createdAlerts.push(alert);
+      createdAlerts.push(stored);
     }
-    return { savedCount: createdAlerts.length, createdAlerts };
+    return { savedCount: createdAlerts.length, createdAlerts, failedAlertIds };
   }
 
   async saveUserAlerts(alerts: DailyUserAlert[]): Promise<number> {
     const { savedCount } = await this.saveUserAlertsWithCreated(alerts);
     return savedCount;
+  }
+
+  async recordAlertDeliveryStatus(
+    userId: string,
+    alertId: string,
+    update: NotificationDeliveryStatusUpdate
+  ): Promise<{ updated: boolean; reason?: string }> {
+    const safeIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    if (!safeIdRe.test(userId) || !safeIdRe.test(alertId)) {
+      return { updated: false, reason: 'invalid_id' };
+    }
+    const isValidIsoTimestamp = (v: unknown): v is string =>
+      typeof v === 'string' && v.trim().length > 0 && !Number.isNaN(Date.parse(v));
+
+    if (update.status === 'delivered' && !isValidIsoTimestamp(update.deliveredAt)) {
+      return { updated: false, reason: 'missing_delivered_at' };
+    }
+
+    const key = `${userId}:${alertId}`;
+    const existing = this.savedAlerts.get(key);
+    if (!existing) return { updated: false, reason: 'not_found' };
+    if (existing.userId !== userId) return { updated: false, reason: 'owner_mismatch' };
+    if (existing.deliveryStatus === 'delivered' && update.status !== 'delivered') {
+      return { updated: false, reason: 'already_delivered' };
+    }
+    if (
+      existing.deliveryStatus === 'partial' &&
+      update.status !== 'partial' &&
+      update.status !== 'delivered'
+    ) {
+      return { updated: false, reason: 'cannot_regress_partial' };
+    }
+    const allowDeliveredAt = update.status === 'delivered' || update.status === 'partial';
+    const mergeKeys = (prev?: string[], next?: string[]): string[] | undefined => {
+      const merged = new Set<string>([...(prev ?? []), ...(next ?? [])]);
+      return merged.size > 0 ? Array.from(merged).slice(0, 500) : undefined;
+    };
+    const deliveredTokenKeys = mergeKeys(existing.deliveredTokenKeys, update.deliveredTokenKeys);
+    const ambiguousTokenKeys = mergeKeys(existing.ambiguousTokenKeys, update.ambiguousTokenKeys);
+
+    this.savedAlerts.set(key, {
+      ...existing,
+      // Explicitly preserve existing read/unread state
+      read: existing.read,
+      deliveryStatus: update.status,
+      deliveryAttempts: Math.max(existing.deliveryAttempts ?? 0, Math.max(0, Math.floor(update.attempts))),
+      firstAttemptedAt: existing.firstAttemptedAt ?? update.attemptedAt,
+      lastAttemptedAt: update.attemptedAt,
+      ...(allowDeliveredAt && isValidIsoTimestamp(update.deliveredAt) ? { deliveredAt: update.deliveredAt } : {}),
+      ...(deliveredTokenKeys ? { deliveredTokenKeys } : {}),
+      ...(ambiguousTokenKeys ? { ambiguousTokenKeys } : {}),
+      ...(update.errorClass ? { lastDeliveryErrorClass: update.errorClass } : {}),
+      ...(update.errorCode ? { lastDeliveryErrorCode: redactSensitiveText(update.errorCode, 80) } : {}),
+    });
+    return { updated: true };
+  }
+
+  async recordNotificationLedgerStatus(
+    userId: string,
+    alertId: string,
+    update: NotificationLedgerUpdate
+  ): Promise<{ updated: boolean; ledgerId?: string; reason?: string }> {
+    const safeIdRe = /^[a-zA-Z0-9_-]{1,128}$/;
+    const safeTokenKeyRe = /^t_[a-zA-Z0-9_-]{1,32}$/;
+    if (!safeIdRe.test(userId) || !safeIdRe.test(alertId) || !safeIdRe.test(update.jobId)) {
+      return { updated: false, reason: 'invalid_id' };
+    }
+    const isValidIso = (v: unknown): v is string =>
+      typeof v === 'string' && v.trim().length > 0 && !Number.isNaN(Date.parse(v));
+    if (update.status === 'delivered' && !isValidIso(update.deliveredAt)) {
+      return { updated: false, reason: 'missing_delivered_at' };
+    }
+
+    const ledgerId = `nl_${createHash('sha256')
+      .update(`${userId}\0${update.channel}\0${alertId}`)
+      .digest('hex')
+      .slice(0, 40)}`;
+    const existing = this.notificationLedger.get(ledgerId);
+    if (existing) {
+      if (existing.userId !== userId || existing.channel !== update.channel) {
+        return { updated: false, ledgerId, reason: 'owner_mismatch' };
+      }
+      if (existing.status === 'delivered' && update.status !== 'delivered') {
+        return { updated: false, ledgerId, reason: 'already_delivered' };
+      }
+      if (
+        existing.status === 'partial' &&
+        update.status !== 'partial' &&
+        update.status !== 'delivered'
+      ) {
+        return { updated: false, ledgerId, reason: 'cannot_regress_partial' };
+      }
+    }
+    const sanitizeKeys = (prev?: string[], next?: string[]): string[] | undefined => {
+      const merged = new Set<string>();
+      for (const k of [...(prev ?? []), ...(next ?? [])]) {
+        if (safeTokenKeyRe.test(k)) merged.add(k);
+      }
+      return merged.size > 0 ? Array.from(merged).slice(0, 500) : undefined;
+    };
+    const deliveredTokenKeys = sanitizeKeys(existing?.deliveredTokenKeys, update.deliveredTokenKeys);
+    const ambiguousTokenKeys = sanitizeKeys(existing?.ambiguousTokenKeys, update.ambiguousTokenKeys);
+    const unresolvedStatuses = new Set<NotificationDeliveryStatus>([
+      'pending',
+      'partial',
+      'failed_retryable',
+    ]);
+    const hasAmbiguous = Boolean(ambiguousTokenKeys && ambiguousTokenKeys.length > 0);
+    const isResolved = !unresolvedStatuses.has(update.status) && !hasAmbiguous;
+    const retentionDays = Math.min(Math.max(Math.floor(update.retentionDays ?? 90), 7), 365);
+    const nowIso = new Date().toISOString();
+    const allowDeliveredAt = update.status === 'delivered' || update.status === 'partial';
+    const nextDeliveredAt =
+      allowDeliveredAt && isValidIso(update.deliveredAt)
+        ? update.deliveredAt
+        : allowDeliveredAt
+        ? existing?.deliveredAt
+        : undefined;
+
+    this.notificationLedger.set(ledgerId, {
+      ledgerId,
+      userId,
+      alertId,
+      jobId: update.jobId.slice(0, 128),
+      category: update.category,
+      channel: update.channel,
+      status: update.status,
+      attempts: Math.max(existing?.attempts ?? 0, Math.max(0, Math.floor(update.attempts))),
+      ...(update.executionId || existing?.executionId
+        ? { executionId: redactSensitiveText(update.executionId ?? existing?.executionId ?? '', 80) }
+        : {}),
+      firstAttemptedAt: existing?.firstAttemptedAt ?? update.attemptedAt,
+      lastAttemptedAt: update.attemptedAt,
+      ...(nextDeliveredAt ? { deliveredAt: nextDeliveredAt } : {}),
+      ...(deliveredTokenKeys ? { deliveredTokenKeys } : {}),
+      ...(ambiguousTokenKeys ? { ambiguousTokenKeys } : {}),
+      ...(update.deliveryGuarantee || existing?.deliveryGuarantee
+        ? { deliveryGuarantee: update.deliveryGuarantee ?? existing?.deliveryGuarantee }
+        : {}),
+      ...(update.errorClass ? { errorClass: update.errorClass } : {}),
+      ...(update.errorCode ? { errorCode: redactSensitiveText(update.errorCode, 80) } : {}),
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      ...(isResolved
+        ? { retentionExpiresAt: new Date(Date.now() + retentionDays * 86_400_000).toISOString() }
+        : {}),
+    });
+    return { updated: true, ledgerId };
+  }
+
+  async listNotificationLedgerEntries(
+    userId: string,
+    maxItems = 500
+  ): Promise<NotificationLedgerRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.floor(maxItems), 1), 500);
+    return Array.from(this.notificationLedger.values())
+      .filter((r) => r.userId === userId)
+      .slice(0, safeLimit)
+      .map((r) => ({ ...r }));
+  }
+
+  async cleanupNotificationLedger(
+    now: Date = new Date(),
+    maxDeletes = 100
+  ): Promise<{ deletedCount: number; skippedUnresolved: number }> {
+    const unresolved = new Set<NotificationDeliveryStatus>([
+      'pending',
+      'partial',
+      'failed_retryable',
+    ]);
+    const nowIso = now.toISOString();
+    let deletedCount = 0;
+    let skippedUnresolved = 0;
+    for (const [id, rec] of Array.from(this.notificationLedger.entries()).slice(0, maxDeletes)) {
+      if (
+        unresolved.has(rec.status) ||
+        (rec.ambiguousTokenKeys?.length ?? 0) > 0 ||
+        !rec.retentionExpiresAt
+      ) {
+        skippedUnresolved++;
+        continue;
+      }
+      if (rec.retentionExpiresAt < nowIso) {
+        this.notificationLedger.delete(id);
+        deletedCount++;
+      }
+    }
+    return { deletedCount, skippedUnresolved };
   }
 }
 
@@ -1034,6 +1244,12 @@ export interface PipelineSummary {
   deferredQueueTruncatedCount: number;
   healthPersistenceFailed: boolean;
   summaryPersistenceFailed: boolean;
+  deliveryLedgerPersistenceFailed: boolean;
+  deliveryPersistenceFailures: number;
+  deliveryPersistenceFailedAlertIds: string[];
+  ledgerRecordsWritten: number;
+  digestsRecorded: number;
+  digestsSkippedDuplicate: number;
   skippedSourceReasons: SkippedSourceReason[];
   fetchesSucceeded: number;
   fetchesFailed: number;
@@ -1055,6 +1271,7 @@ export interface PipelineSummary {
   matchRecords: MatchRecord[];
   alertsCreated: number;
   alertStats: AlertGenerationStats;
+  dailyDigests?: DailyDigestSummary[];
   fcmReport?: FcmDeliveryReport;
   pdfStats: PdfPipelineStats;
   amendmentRecords: AmendmentRecord[];
@@ -1073,7 +1290,12 @@ interface RobotsCheckResult {
   reason?: string;
 }
 
-type RobotsHealthStatus = 'blocked_403' | 'blocked_418' | 'server_error_5xx' | 'timeout_or_error';
+type RobotsHealthStatus =
+  | 'blocked_403'
+  | 'blocked_418'
+  | 'access_restricted'
+  | 'server_error_5xx'
+  | 'timeout_or_error';
 
 function classifyRobotsOutcomeFromReason(reason: string): {
   robotsStatus?: RobotsHealthStatus;
@@ -1090,8 +1312,11 @@ function classifyRobotsOutcomeFromReason(reason: string): {
     if (code === 418) {
       return { robotsStatus: 'blocked_418', httpStatus: 418, isTransient: false };
     }
-    if (code === 401 || code === 403 || code === 451) {
-      return { robotsStatus: 'blocked_403', httpStatus: code, isTransient: false };
+    if (code === 401 || code === 451) {
+      return { robotsStatus: 'access_restricted', httpStatus: code, isTransient: false };
+    }
+    if (code === 403) {
+      return { robotsStatus: 'blocked_403', httpStatus: 403, isTransient: false };
     }
     if (code >= 500 && code <= 599) {
       return { robotsStatus: 'server_error_5xx', httpStatus: code, isTransient: true };
@@ -1113,8 +1338,14 @@ function classifyRobotsOutcomeFromReason(reason: string): {
   if (lower.includes('418')) {
     return { robotsStatus: 'blocked_418', httpStatus: 418, isTransient: false };
   }
-  if (lower.includes('403') || lower.includes('401') || lower.includes('451')) {
-    return { robotsStatus: 'blocked_403', httpStatus: null, isTransient: false };
+  if (lower.includes('401')) {
+    return { robotsStatus: 'access_restricted', httpStatus: 401, isTransient: false };
+  }
+  if (lower.includes('451')) {
+    return { robotsStatus: 'access_restricted', httpStatus: 451, isTransient: false };
+  }
+  if (lower.includes('403')) {
+    return { robotsStatus: 'blocked_403', httpStatus: 403, isTransient: false };
   }
   return { robotsStatus: 'timeout_or_error', httpStatus: null, isTransient: true };
 }
@@ -1233,6 +1464,12 @@ export async function runDiscoveryPipeline(
   let deferredQueueTruncatedCount = 0;
   let healthPersistenceFailed = false;
   let summaryPersistenceFailed = false;
+  let deliveryLedgerPersistenceFailed = false;
+  let deliveryPersistenceFailures = 0;
+  const deliveryPersistenceFailedAlertIds: string[] = [];
+  let ledgerRecordsWritten = 0;
+  let digestsRecorded = 0;
+  let digestsSkippedDuplicate = 0;
   let cancelled = false;
   let lastErrorSummary = '';
 
@@ -1269,8 +1506,15 @@ export async function runDiscoveryPipeline(
       }
       options.onSourceHealthUpdated?.(next);
     } catch (healthErr) {
-      healthPersistenceFailed = true;
       const msg = healthErr instanceof Error ? healthErr.message : 'source health persist failed';
+      if (
+        msg.includes('EXECUTION_CANCELLED') ||
+        msg.includes('EXECUTION_TIMEOUT') ||
+        msg.includes('LOCK_UNAVAILABLE')
+      ) {
+        throw healthErr;
+      }
+      healthPersistenceFailed = true;
       bumpError(classifyScannerError(msg));
       lastErrorSummary = redactSensitiveText(msg, 240);
     }
@@ -1354,9 +1598,14 @@ export async function runDiscoveryPipeline(
           const unavailableReason =
             robotsResult.reason || `robots.txt unavailable for ${hostKey}; refusing to crawl.`;
           const robotsClass = classifyRobotsOutcomeFromReason(unavailableReason);
+          const resolvedStatus = robotsResult.httpStatus ?? robotsClass.httpStatus;
           bumpError(
             robotsClass.isTransient
-              ? classifyTransientRobotsError(unavailableReason, robotsResult.httpStatus ?? robotsClass.httpStatus)
+              ? classifyTransientRobotsError(unavailableReason, resolvedStatus)
+              : robotsClass.robotsStatus === 'access_restricted'
+              ? resolvedStatus === 401
+                ? 'captcha_or_auth'
+                : 'http_error'
               : 'robots_blocked'
           );
           return {
@@ -1850,6 +2099,10 @@ export async function runDiscoveryPipeline(
           reason: discovery.policySkippedReason,
           classification: robotsClass.isTransient
             ? classifyTransientRobotsError(discovery.policySkippedReason, robotsClass.httpStatus)
+            : robotsClass.robotsStatus === 'access_restricted'
+            ? robotsClass.httpStatus === 401
+              ? 'captcha_or_auth'
+              : 'http_error'
             : classifyScannerError(discovery.policySkippedReason),
         });
         const run: ScanRunRecord = {
@@ -2908,6 +3161,7 @@ export async function runDiscoveryPipeline(
   let sweepExpiredPersisted = 0;
   let alertsCreated = 0;
   let createdAlerts: DailyUserAlert[] = [];
+  let dailyDigests: DailyDigestSummary[] = [];
   let matchRecords: MatchRecord[] = [];
   let fcmReport: FcmDeliveryReport | undefined;
   let alertStats: AlertGenerationStats = {
@@ -2917,6 +3171,11 @@ export async function runDiscoveryPipeline(
     corrigenda: 0,
     statusChanges: 0,
     duplicatesPrevented: 0,
+    skippedByPreferences: 0,
+    skippedUnpublishedOrInvalid: 0,
+    insufficientInfoSkipped: 0,
+    potentiallyEligibleSkipped: 0,
+    cappedByDailyLimit: 0,
   };
 
   if (!cancelled) {
@@ -2993,23 +3252,261 @@ export async function runDiscoveryPipeline(
       if (repository.listRegisteredUsers) {
         const users = await repository.listRegisteredUsers();
         const currentJobs = Array.from(jobsById.values());
+        const currentSnapshots = Array.from(originalSnapshotMap.values());
+
+        // Load persistent notification ledger per user (independent of `/users/{uid}/notifications`)
+        const ledgerByUserChannelAlert = new Map<string, NotificationLedgerRecord>();
+        const unresolvedPushAlertIdsByUser = new Map<string, Set<string>>();
+        for (const u of users) {
+          const entries = repository.listNotificationLedgerEntries
+            ? await repository.listNotificationLedgerEntries(u.uid, 500)
+            : u.notificationLedger ?? [];
+          for (const entry of entries) {
+            ledgerByUserChannelAlert.set(`${u.uid}:${entry.channel}:${entry.alertId}`, entry);
+            if (
+              entry.channel === 'push' &&
+              (entry.status === 'partial' || entry.status === 'failed_retryable')
+            ) {
+              const set = unresolvedPushAlertIdsByUser.get(u.uid) ?? new Set<string>();
+              set.add(entry.alertId);
+              unresolvedPushAlertIdsByUser.set(u.uid, set);
+            }
+          }
+        }
+
+        const ledgerKey = (userId: string, channel: NotificationDeliveryChannel, alertId: string) =>
+          `${userId}:${channel}:${alertId}`;
+        const finalizedPushStatuses = new Set<NotificationDeliveryStatus>([
+          'delivered',
+          'dry_run',
+          'failed_permanent',
+        ]);
+        const finalizedDigestStatuses = new Set<NotificationDeliveryStatus>([
+          'delivered',
+          'dry_run',
+          'skipped_preferences',
+        ]);
+
+        // Unblock unresolved push retries even if the in-app doc was already created on an earlier scan;
+        // `saveWithCreated` still skips creating duplicate in-app documents and preserves `read` state.
+        const usersForAlerts: RegisteredUserRecord[] = users.map((u) => {
+          const unresolved = unresolvedPushAlertIdsByUser.get(u.uid);
+          if (!unresolved || unresolved.size === 0 || !u.existingAlertIds) return u;
+          const filtered = new Set<string>();
+          for (const id of u.existingAlertIds) {
+            if (!unresolved.has(id)) filtered.add(id);
+          }
+          return { ...u, existingAlertIds: filtered };
+        });
+
         matchRecords = generateMatchRecords(users, currentJobs, { now, includePending: false });
-        const generated = generateDailyUserAlerts(users, currentJobs, events, now);
+        const generated = generateDailyUserAlerts(usersForAlerts, currentJobs, events, now, {
+          originalSnapshots: currentSnapshots,
+        });
         alertStats = generated.stats;
 
+        // Enforce independent channel gating: never persist in-app docs when channels.inApp === false
+        const inAppAlerts = generated.alerts.filter(
+          (a) => !a.channels || a.channels.includes('in_app')
+        );
         if (dryRun) {
           alertsCreated = 0;
-          createdAlerts = generated.alerts;
+          createdAlerts = inAppAlerts;
         } else if (saveWithCreated) {
-          const persisted = await saveWithCreated(generated.alerts);
+          const persisted = await saveWithCreated(inAppAlerts);
           alertsCreated = persisted.savedCount;
           createdAlerts = persisted.createdAlerts;
         } else if (repository.saveUserAlerts) {
-          alertsCreated = await repository.saveUserAlerts(generated.alerts);
+          alertsCreated = await repository.saveUserAlerts(inAppAlerts);
+          createdAlerts = inAppAlerts;
         }
 
-        if (options.fcmDispatcher && createdAlerts.length > 0) {
-          fcmReport = await options.fcmDispatcher.dispatchAlerts(createdAlerts);
+        const inAppAlertKeys = new Set(inAppAlerts.map((a) => `${a.userId}:${a.id}`));
+
+        // Digest deduplication strictly via persistent ledger (works even when inApp === false)
+        const digestAlertsRaw = generated.alerts.filter(
+          (a) => !a.channels || a.channels.includes('daily_digest')
+        );
+        const digestAlertsDeduped: DailyUserAlert[] = [];
+        for (const a of digestAlertsRaw) {
+          const existingDigestItem = ledgerByUserChannelAlert.get(ledgerKey(a.userId, 'daily_digest', a.id));
+          if (existingDigestItem && finalizedDigestStatuses.has(existingDigestItem.status)) {
+            digestsSkippedDuplicate++;
+            continue;
+          }
+          digestAlertsDeduped.push(a);
+        }
+
+        const builtDigests = buildDailyDigestsForUsers(users, digestAlertsDeduped, now, {
+          jobsById,
+          originalSnapshots: currentSnapshots,
+        });
+
+        const freshDigests: DailyDigestSummary[] = [];
+        for (const digest of builtDigests) {
+          const existingDigest = ledgerByUserChannelAlert.get(
+            ledgerKey(digest.userId, 'daily_digest', digest.digestId)
+          );
+          if (existingDigest && finalizedDigestStatuses.has(existingDigest.status) && digest.items.length === 0) {
+            digestsSkippedDuplicate++;
+            continue;
+          }
+          if (!dryRun && repository.recordNotificationLedgerStatus) {
+            try {
+              const nowIso = now.toISOString();
+              const res = await repository.recordNotificationLedgerStatus(
+                digest.userId,
+                digest.digestId,
+                {
+                  jobId: digest.items[0]?.jobId || digest.digestId,
+                  category: 'daily_digest',
+                  channel: 'daily_digest',
+                  status: digest.deliveryStatus === 'skipped_preferences' ? 'skipped_preferences' : 'dry_run',
+                  attempts: 0,
+                  attemptedAt: nowIso,
+                  executionId,
+                  deliveryGuarantee: 'dry_run',
+                }
+              );
+              if (res.updated) {
+                ledgerRecordsWritten++;
+                digestsRecorded++;
+              } else if (res.reason === 'already_delivered') {
+                digestsSkippedDuplicate++;
+              }
+              for (const item of digest.items) {
+                const itemRes = await repository.recordNotificationLedgerStatus(
+                  digest.userId,
+                  item.alertId,
+                  {
+                    jobId: item.jobId,
+                    category: item.category,
+                    channel: 'daily_digest',
+                    status: 'dry_run',
+                    attempts: 0,
+                    attemptedAt: nowIso,
+                    executionId,
+                    deliveryGuarantee: 'dry_run',
+                  }
+                );
+                if (itemRes.updated) ledgerRecordsWritten++;
+              }
+            } catch (err) {
+              if (
+                err instanceof Error &&
+                err.message.includes('EXECUTION_CANCELLED: fencing check failed')
+              ) {
+                throw err;
+              }
+              deliveryLedgerPersistenceFailed = true;
+              deliveryPersistenceFailures++;
+              if (!deliveryPersistenceFailedAlertIds.includes(digest.digestId)) {
+                deliveryPersistenceFailedAlertIds.push(digest.digestId);
+              }
+              bumpError(classifyScannerError(err instanceof Error ? err.message : 'ledger persist failed'));
+            }
+          }
+          freshDigests.push(digest);
+        }
+        dailyDigests = freshDigests;
+
+        // Push deduplication + resume state hydrated from persistent ledger (independent of inApp)
+        const pushCandidates = generated.alerts.filter(
+          (a) => !a.channels || a.channels.includes('push')
+        );
+        const pushAlerts: DailyUserAlert[] = [];
+        const pushAlertLookup = new Map<string, DailyUserAlert>();
+        for (const a of pushCandidates) {
+          const existingPush = ledgerByUserChannelAlert.get(ledgerKey(a.userId, 'push', a.id));
+          if (existingPush && finalizedPushStatuses.has(existingPush.status)) {
+            alertStats.duplicatesPrevented++;
+            continue;
+          }
+          const hydrated: DailyUserAlert = existingPush
+            ? {
+                ...a,
+                deliveryStatus: existingPush.status,
+                deliveryAttempts: existingPush.attempts,
+                ...(existingPush.deliveredTokenKeys
+                  ? { deliveredTokenKeys: [...existingPush.deliveredTokenKeys] }
+                  : {}),
+                ...(existingPush.ambiguousTokenKeys
+                  ? { ambiguousTokenKeys: [...existingPush.ambiguousTokenKeys] }
+                  : {}),
+              }
+            : a;
+          pushAlerts.push(hydrated);
+          pushAlertLookup.set(`${hydrated.userId}:${hydrated.id}`, hydrated);
+        }
+
+        if (options.fcmDispatcher && pushAlerts.length > 0 && !options.signal?.aborted) {
+          // Automatically wire onDeliveryRecord into the persistent ledger + in-app alert status
+          const autoPersistDeliveryRecord = async (
+            record: import('./scannerConfig').NotificationDeliveryAttemptRecord
+          ) => {
+            if (dryRun) return;
+            const alertMeta = pushAlertLookup.get(`${record.userId}:${record.alertId}`);
+            const resolvedJobId = record.jobId ?? alertMeta?.jobId ?? 'unknown';
+            const resolvedCategory = record.category ?? alertMeta?.category ?? 'match';
+
+            if (repository.recordNotificationLedgerStatus) {
+              const ledgerRes = await repository.recordNotificationLedgerStatus(
+                record.userId,
+                record.alertId,
+                {
+                  jobId: resolvedJobId,
+                  category: resolvedCategory,
+                  channel: record.channel,
+                  status: record.status,
+                  attempts: record.attempts,
+                  attemptedAt: record.lastAttemptedAt,
+                  ...(record.deliveredAt ? { deliveredAt: record.deliveredAt } : {}),
+                  ...(record.deliveredTokenKeys ? { deliveredTokenKeys: record.deliveredTokenKeys } : {}),
+                  ...(record.ambiguousTokenKeys ? { ambiguousTokenKeys: record.ambiguousTokenKeys } : {}),
+                  ...(record.deliveryGuarantee ? { deliveryGuarantee: record.deliveryGuarantee } : {}),
+                  ...(record.errorClass ? { errorClass: record.errorClass } : {}),
+                  ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+                  executionId,
+                }
+              );
+              if (ledgerRes.updated) {
+                ledgerRecordsWritten++;
+              } else if (ledgerRes.reason === 'invalid_id' || ledgerRes.reason === 'missing_delivered_at') {
+                throw new Error(`LEDGER_PERSIST_REJECTED: ${ledgerRes.reason}`);
+              }
+            }
+
+            if (
+              repository.recordAlertDeliveryStatus &&
+              inAppAlertKeys.has(`${record.userId}:${record.alertId}`)
+            ) {
+              await repository.recordAlertDeliveryStatus(record.userId, record.alertId, {
+                status: record.status,
+                attempts: record.attempts,
+                attemptedAt: record.lastAttemptedAt,
+                ...(record.deliveredAt ? { deliveredAt: record.deliveredAt } : {}),
+                ...(record.deliveredTokenKeys ? { deliveredTokenKeys: record.deliveredTokenKeys } : {}),
+                ...(record.ambiguousTokenKeys ? { ambiguousTokenKeys: record.ambiguousTokenKeys } : {}),
+                ...(record.errorClass ? { errorClass: record.errorClass } : {}),
+                ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+                executionId,
+              });
+            }
+          };
+
+          fcmReport = await options.fcmDispatcher.dispatchAlerts(pushAlerts, {
+            executionId,
+            onDeliveryRecord: autoPersistDeliveryRecord,
+          });
+          if ((fcmReport.deliveryPersistenceFailedCount ?? 0) > 0) {
+            deliveryLedgerPersistenceFailed = true;
+            deliveryPersistenceFailures += fcmReport.deliveryPersistenceFailedCount ?? 0;
+            for (const aid of fcmReport.deliveryPersistenceFailedAlertIds ?? []) {
+              if (!deliveryPersistenceFailedAlertIds.includes(aid)) {
+                deliveryPersistenceFailedAlertIds.push(aid);
+              }
+            }
+          }
         }
       }
     }
@@ -3030,7 +3527,8 @@ export async function runDiscoveryPipeline(
       : sourcesFailed > 0 ||
         runs.some((r) => r.status === 'partial') ||
         healthPersistenceFailed ||
-        summaryPersistenceFailed
+        summaryPersistenceFailed ||
+        deliveryLedgerPersistenceFailed
       ? 'partial'
       : 'success';
 
@@ -3066,6 +3564,7 @@ export async function runDiscoveryPipeline(
         ...(options.fencingToken !== undefined ? { fencingToken: options.fencingToken } : {}),
         ...(healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
         ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
+        ...(deliveryLedgerPersistenceFailed ? { deliveryLedgerPersistenceFailed: true } : {}),
         schedulerActive: false,
         autoPublishAllowed: false,
       });
@@ -3095,6 +3594,12 @@ export async function runDiscoveryPipeline(
     deferredQueueTruncatedCount,
     healthPersistenceFailed,
     summaryPersistenceFailed,
+    deliveryLedgerPersistenceFailed,
+    deliveryPersistenceFailures,
+    deliveryPersistenceFailedAlertIds,
+    ledgerRecordsWritten,
+    digestsRecorded,
+    digestsSkippedDuplicate,
     skippedSourceReasons,
     fetchesSucceeded,
     fetchesFailed,
@@ -3116,6 +3621,7 @@ export async function runDiscoveryPipeline(
     matchRecords,
     alertsCreated,
     alertStats,
+    dailyDigests,
     fcmReport,
     pdfStats,
     amendmentRecords: Array.from(amendmentMap.values()),

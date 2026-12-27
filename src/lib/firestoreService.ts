@@ -13,7 +13,13 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  db,
+  handleFirestoreError,
+  isOfflineConnectionError,
+  OperationType,
+  reconnectFirestore,
+} from './firebase';
 import {
   createEmptyProfile,
   DEGREE_STREAMS,
@@ -246,32 +252,27 @@ export async function createUserProfile(
 const inFlightEnsureProfile = new Map<string, Promise<StudentProfile>>();
 
 function isTransientOfflineError(error: unknown): boolean {
+  if (isOfflineConnectionError(error)) return true;
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code: unknown }).code).toLowerCase()
-      : '';
-  return (
-    code === 'unavailable' ||
-    code === 'deadline-exceeded' ||
-    msg.includes('client is offline') ||
-    msg.includes('backend didn\'t respond') ||
-    msg.includes('unavailable') ||
-    msg.includes('timeout')
-  );
+  return msg.includes('unavailable');
 }
 
 async function retryOnTransientOffline<T>(operation: () => Promise<T>): Promise<T> {
-  const delaysMs = [1200, 2500];
+  const delaysMs = [1500, 3000];
   let lastError: unknown;
   for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
     try {
       return await operation();
     } catch (error) {
       lastError = error;
-      if (attempt === delaysMs.length || !isTransientOfflineError(error)) {
+      if (
+        attempt === delaysMs.length ||
+        !isTransientOfflineError(error) ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false)
+      ) {
         throw error;
       }
+      await reconnectFirestore();
       await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
     }
   }
@@ -291,7 +292,7 @@ export async function ensureUserProfile(
     const ref = doc(db, 'users', uid);
 
     // Step 1: Read first so existing profiles never trigger an unnecessary create/write check.
-    // Retry briefly if the initial Firestore transport handshake reports transient offline state.
+    // Retry briefly (re-enabling network) if the initial Firestore transport reports transient offline state.
     try {
       const existingSnap = await retryOnTransientOffline(() => getDoc(ref));
       if (existingSnap.exists()) {
@@ -299,6 +300,12 @@ export async function ensureUserProfile(
       }
     } catch (readError) {
       inFlightEnsureProfile.delete(uid);
+      if (isTransientOfflineError(readError)) {
+        console.warn(
+          `Transient Firestore offline error reading ${path}; user can retry sync once connected.`
+        );
+        throw new Error('Failed to get document because the client is offline.');
+      }
       handleFirestoreError(readError, OperationType.GET, path);
     }
 

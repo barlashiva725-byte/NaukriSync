@@ -98,9 +98,14 @@ function validateDiscoveryRequestBody(raw: unknown):
   };
 }
 
+function isFenceViolationError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes('EXECUTION_CANCELLED: fencing check failed');
+}
+
 function createFencedRepositoryProxy(
   repo: ScannerRepository,
-  assertOwnership: () => void
+  assertOwnership: () => void,
+  onFenceViolation?: () => void
 ): ScannerRepository {
   const base = repo as ScannerRepository & {
     saveUserAlertsWithCreated?: (
@@ -108,60 +113,71 @@ function createFencedRepositoryProxy(
     ) => Promise<{ savedCount: number; createdAlerts: DailyUserAlert[] }>;
   };
 
+  const guardMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
+    assertOwnership();
+    try {
+      return await fn();
+    } catch (err) {
+      if (isFenceViolationError(err)) {
+        onFenceViolation?.();
+      }
+      throw err;
+    }
+  };
+
   return {
     ...(repo.listActiveSources ? { listActiveSources: () => repo.listActiveSources!() } : {}),
     listExistingJobs: () => repo.listExistingJobs(),
     listKnownContentHashes: () => repo.listKnownContentHashes(),
-    upsertJob: async (job, contentHash) => {
-      assertOwnership();
-      return repo.upsertJob(job, contentHash);
-    },
-    recordScanRun: async (run) => {
-      assertOwnership();
-      return repo.recordScanRun(run);
-    },
+    upsertJob: (job, contentHash) => guardMutation(() => repo.upsertJob(job, contentHash)),
+    recordScanRun: (run) => guardMutation(() => repo.recordScanRun(run)),
     ...(repo.listAmendments ? { listAmendments: () => repo.listAmendments!() } : {}),
     ...(repo.saveAmendment
-      ? {
-          saveAmendment: async (record) => {
-            assertOwnership();
-            return repo.saveAmendment!(record);
-          },
-        }
+      ? { saveAmendment: (record) => guardMutation(() => repo.saveAmendment!(record)) }
       : {}),
     ...(repo.listOriginalSnapshots ? { listOriginalSnapshots: () => repo.listOriginalSnapshots!() } : {}),
     ...(repo.saveOriginalSnapshot
-      ? {
-          saveOriginalSnapshot: async (snapshot) => {
-            assertOwnership();
-            return repo.saveOriginalSnapshot!(snapshot);
-          },
-        }
+      ? { saveOriginalSnapshot: (snapshot) => guardMutation(() => repo.saveOriginalSnapshot!(snapshot)) }
       : {}),
     ...(repo.listRegisteredUsers ? { listRegisteredUsers: () => repo.listRegisteredUsers!() } : {}),
     ...(repo.saveUserAlerts
-      ? {
-          saveUserAlerts: async (alerts) => {
-            assertOwnership();
-            return repo.saveUserAlerts!(alerts);
-          },
-        }
+      ? { saveUserAlerts: (alerts) => guardMutation(() => repo.saveUserAlerts!(alerts)) }
       : {}),
     ...(typeof base.saveUserAlertsWithCreated === 'function'
       ? {
-          saveUserAlertsWithCreated: async (alerts: DailyUserAlert[]) => {
-            assertOwnership();
-            return base.saveUserAlertsWithCreated!(alerts);
-          },
+          saveUserAlertsWithCreated: (alerts: DailyUserAlert[]) =>
+            guardMutation(() => base.saveUserAlertsWithCreated!(alerts)),
+        }
+      : {}),
+    ...(repo.recordAlertDeliveryStatus
+      ? {
+          recordAlertDeliveryStatus: (userId, alertId, update) =>
+            guardMutation(() => repo.recordAlertDeliveryStatus!(userId, alertId, update)),
+        }
+      : {}),
+    ...(repo.recordNotificationLedgerStatus
+      ? {
+          recordNotificationLedgerStatus: (userId, alertId, update) =>
+            guardMutation(() => repo.recordNotificationLedgerStatus!(userId, alertId, update)),
+        }
+      : {}),
+    ...(repo.listNotificationLedgerEntries
+      ? {
+          listNotificationLedgerEntries: (userId, maxItems) =>
+            repo.listNotificationLedgerEntries!(userId, maxItems),
+        }
+      : {}),
+    ...(repo.cleanupNotificationLedger
+      ? {
+          cleanupNotificationLedger: (now, maxDeletes) =>
+            guardMutation(() => repo.cleanupNotificationLedger!(now, maxDeletes)),
         }
       : {}),
     ...(repo.listDeferredDetailUrls ? { listDeferredDetailUrls: (sourceId) => repo.listDeferredDetailUrls!(sourceId) } : {}),
     ...(repo.saveDeferredDetailUrls
       ? {
-          saveDeferredDetailUrls: async (sourceId, urls) => {
-            assertOwnership();
-            return repo.saveDeferredDetailUrls!(sourceId, urls);
-          },
+          saveDeferredDetailUrls: (sourceId, urls) =>
+            guardMutation(() => repo.saveDeferredDetailUrls!(sourceId, urls)),
         }
       : {}),
     ...(repo.listDeferredDetailEntries
@@ -169,18 +185,20 @@ function createFencedRepositoryProxy(
       : {}),
     ...(repo.saveDeferredDetailEntries
       ? {
-          saveDeferredDetailEntries: async (sourceId, entries) => {
-            assertOwnership();
-            return repo.saveDeferredDetailEntries!(sourceId, entries);
-          },
+          saveDeferredDetailEntries: (sourceId, entries) =>
+            guardMutation(() => repo.saveDeferredDetailEntries!(sourceId, entries)),
         }
       : {}),
     ...(repo.updateDeferredDetailEntries
       ? {
-          updateDeferredDetailEntries: async (sourceId, updater) => {
-            assertOwnership();
-            return repo.updateDeferredDetailEntries!(sourceId, updater);
-          },
+          updateDeferredDetailEntries: (sourceId, updater) =>
+            guardMutation(() => repo.updateDeferredDetailEntries!(sourceId, updater)),
+        }
+      : {}),
+    ...(repo.recordExecutionCompleted
+      ? {
+          recordExecutionCompleted: (key, completedAtMs, execId) =>
+            guardMutation(() => repo.recordExecutionCompleted!(key, completedAtMs, execId)),
         }
       : {}),
     // Allow summary persistence for this run's unique executionId even after lock loss so audit history is kept
@@ -190,12 +208,7 @@ function createFencedRepositoryProxy(
     ...(repo.listExecutionSummaries ? { listExecutionSummaries: (limit) => repo.listExecutionSummaries!(limit) } : {}),
     ...(repo.getSourceHealth ? { getSourceHealth: (sourceId) => repo.getSourceHealth!(sourceId) } : {}),
     ...(repo.saveSourceHealth
-      ? {
-          saveSourceHealth: async (snapshot) => {
-            assertOwnership();
-            return repo.saveSourceHealth!(snapshot);
-          },
-        }
+      ? { saveSourceHealth: (snapshot) => guardMutation(() => repo.saveSourceHealth!(snapshot)) }
       : {}),
     ...(repo.listSourceHealth ? { listSourceHealth: () => repo.listSourceHealth!() } : {}),
   } as ScannerRepository;
@@ -359,6 +372,26 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       }
       distributedLockAcquired = true;
       fencingToken = lockResult.fencingToken ?? lockResult.lock?.fencingToken;
+      if (typeof fencingToken !== 'number' || !Number.isInteger(fencingToken) || fencingToken < 1) {
+        logger({
+          severity: 'ERROR',
+          event: 'discovery_lock_invalid_token',
+          timestamp: new Date().toISOString(),
+          executionId,
+          lockKey,
+        });
+        try {
+          await config.repository.releaseExecutionLock(lockKey, lockOwnerId);
+        } catch {
+          // Best-effort cleanup after invalid token response
+        }
+        distributedLockAcquired = false;
+        res.status(503).json({
+          ok: false,
+          error: 'Distributed lock returned an invalid fencing token.',
+        });
+        return;
+      }
       if (lockResult.recoveredExpiredLock) {
         logger({
           severity: 'WARNING',
@@ -418,6 +451,29 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         throw new Error('EXECUTION_CANCELLED: distributed lock ownership lost');
       }
     };
+
+    const onFenceViolation = () => {
+      if (!lockLost) {
+        lockLost = true;
+        if (renewHandle) clearInterval(renewHandle);
+        logger({
+          severity: 'ERROR',
+          event: 'discovery_fence_violation',
+          timestamp: new Date().toISOString(),
+          executionId,
+          lockKey,
+          fencingToken,
+        });
+      }
+      if (!abortController.signal.aborted) {
+        abortController.abort(new Error('EXECUTION_CANCELLED: transactional fencing validation failed'));
+      }
+    };
+
+    const txFencedRepo =
+      typeof config.repository.withExecutionFence === 'function' && fencingToken !== undefined
+        ? config.repository.withExecutionFence({ lockKey, ownerId: lockOwnerId, fencingToken })
+        : config.repository;
 
     try {
       // Cross-instance persistent cooldown check (serialized inside lock)
@@ -504,7 +560,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       }, maxRunDurationMs);
       timeoutHandle.unref?.();
 
-      const fencedRepo = createFencedRepositoryProxy(config.repository, assertOwnership);
+      const fencedRepo = createFencedRepositoryProxy(txFencedRepo, assertOwnership, onFenceViolation);
 
       pipelineSettled = false;
       const pipelinePromise = runDiscoveryPipeline(sources, fencedRepo, {
@@ -608,8 +664,8 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       if (summary.status === 'success' || summary.status === 'partial') {
         const completedAtMs = Date.now();
         lastRunCompletedAtMs = completedAtMs;
-        if (config.repository.recordExecutionCompleted) {
-          await config.repository.recordExecutionCompleted(lockKey, completedAtMs, summary.executionId);
+        if (fencedRepo.recordExecutionCompleted) {
+          await fencedRepo.recordExecutionCompleted(lockKey, completedAtMs, summary.executionId);
         }
       }
 
@@ -709,9 +765,9 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       const completedAtIso = new Date().toISOString();
       const durationMs = Math.max(0, Date.now() - invocationStartMs);
       let summaryPersistenceFailed = Boolean(latestProgress.summaryPersistenceFailed);
-      if (!pipelinePersistedSummary && config.repository.saveExecutionSummary) {
+      if (!pipelinePersistedSummary && txFencedRepo.saveExecutionSummary) {
         try {
-          await config.repository.saveExecutionSummary({
+          await txFencedRepo.saveExecutionSummary({
             executionId,
             trigger: 'scheduled_http',
             startedAt: startedAtIso,

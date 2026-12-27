@@ -328,25 +328,53 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
 
     return new Promise<Response>((resolve, reject) => {
       let settled = false;
-      const fail = (err: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      };
-
-      const onAbort = () => {
-        req.destroy(
-          init?.signal?.reason instanceof Error
-            ? init.signal.reason
-            : new Error(`Request timed out or aborted for ${rawUrl}`)
-        );
-      };
+      let activeRes: http.IncomingMessage | null = null;
+      const chunks: Buffer[] = [];
 
       const cleanup = () => {
         if (init?.signal) {
           init.signal.removeEventListener('abort', onAbort);
         }
+        chunks.length = 0;
+        if (typeof req.setTimeout === 'function') {
+          try {
+            req.setTimeout(0);
+          } catch {
+            // Ignore timeout clear errors on destroyed sockets
+          }
+        }
+      };
+
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (!req.destroyed) {
+          req.destroy();
+        }
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      const succeed = (response: Response) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(response);
+      };
+
+      const onAbort = () => {
+        const abortErr =
+          init?.signal?.reason instanceof Error
+            ? init.signal.reason
+            : new Error(`Request timed out or aborted for ${rawUrl}`);
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy(abortErr);
+        }
+        req.destroy(abortErr);
+        fail(abortErr);
       };
 
       const reqOpts: https.RequestOptions = {
@@ -368,6 +396,7 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
       };
 
       const req = (isHttps ? httpsRequest : httpRequest)(reqOpts, (res) => {
+        activeRes = res;
         const status = res.statusCode ?? 0;
         const responseHeaders = normalizeResponseHeaders(res.headers);
 
@@ -385,24 +414,19 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
         // For redirect or null-body statuses, never follow automatically; return headers cleanly.
         if (method === 'HEAD' || status === 204 || status === 205 || status === 304 || (status >= 300 && status < 400)) {
           res.resume();
-          if (settled) return;
-          settled = true;
-          cleanup();
           const response = new Response(null, { status, headers: responseHeaders });
           Object.defineProperty(response, 'url', { value: rawUrl });
-          resolve(response);
+          succeed(response);
           return;
         }
 
-        const chunks: Buffer[] = [];
         let totalBytes = 0;
 
         res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           totalBytes += buf.byteLength;
           if (totalBytes > maxResponseBytes) {
-            res.destroy();
-            req.destroy();
             fail(
               new Error(`Response body exceeded maxResponseBytes (${totalBytes} > ${maxResponseBytes}) for ${rawUrl}`)
             );
@@ -413,9 +437,8 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
 
         res.on('end', () => {
           if (settled) return;
-          settled = true;
-          cleanup();
           const rawBody = Buffer.concat(chunks);
+          chunks.length = 0;
           const contentEncoding = (responseHeaders.get('content-encoding') || '')
             .split(',')[0]
             .trim()
@@ -435,7 +458,7 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
             } catch (err) {
               const msg = err instanceof Error ? err.message : 'decompression failed';
               const isLimit = /maxOutputLength|length|buffer/i.test(msg);
-              reject(
+              fail(
                 new Error(
                   isLimit
                     ? `Decompressed response exceeded maxResponseBytes (${maxResponseBytes}) for ${rawUrl}`
@@ -447,7 +470,11 @@ export function createSafeHttpFetch(options: SafeHttpFetchOptions = {}): typeof 
           }
           const response = new Response(new Uint8Array(finalBody), { status, headers: responseHeaders });
           Object.defineProperty(response, 'url', { value: rawUrl });
-          resolve(response);
+          succeed(response);
+        });
+
+        res.on('aborted', () => {
+          fail(new Error(`Response stream aborted for ${rawUrl}`));
         });
 
         res.on('error', fail);

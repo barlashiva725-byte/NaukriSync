@@ -13,7 +13,13 @@
  */
 
 import { OFFICIAL_SOURCES } from '../../src/data/officialSources';
-import type { DataVerificationStatus, JobNotification, StudentProfile } from '../../src/types';
+import type {
+  DataVerificationStatus,
+  EducationLevel,
+  JobNotification,
+  RecruitmentCategory,
+  StudentProfile,
+} from '../../src/types';
 import type { SourceHealthSnapshot } from './sourceHealth';
 
 export const SCANNER_CONFIG = {
@@ -33,6 +39,7 @@ export const SCANNER_CONFIG = {
     sourceHealth: 'sourceHealth',
     users: 'users',
     notificationsSubcollection: 'notifications',
+    notificationDeliveryLedger: 'notificationDeliveryLedger',
     trackedJobsSubcollection: 'trackedJobs',
     fcmTokensSubcollection: 'fcmTokens',
   },
@@ -260,6 +267,14 @@ export interface ReleaseLockResult {
   reason?: 'not_found' | 'not_owner' | 'fencing_token_mismatch';
 }
 
+export interface ExecutionFenceContext {
+  lockKey: string;
+  ownerId: string;
+  fencingToken: number;
+  /** Optional clock provider (used by deterministic fencing tests). */
+  nowFn?: () => Date;
+}
+
 export type DeferredUrlEntryStatus = 'queued' | 'failed_terminal';
 
 export interface DeferredUrlEntry {
@@ -313,6 +328,7 @@ export interface ScanExecutionSummaryRecord {
   lockReleaseDeferred?: boolean;
   healthPersistenceFailed?: boolean;
   summaryPersistenceFailed?: boolean;
+  deliveryLedgerPersistenceFailed?: boolean;
   schedulerActive: false;
   autoPublishAllowed: false;
 }
@@ -549,6 +565,149 @@ export interface JobChangeEvent {
   date: string;
 }
 
+export type NotificationDeliveryChannel = 'in_app' | 'push' | 'daily_digest';
+
+export type NotificationFailureClass = 'retryable' | 'permanent';
+
+export type NotificationDeliveryStatus =
+  | 'pending'
+  | 'dry_run'
+  | 'delivered'
+  | 'partial'
+  | 'failed_retryable'
+  | 'failed_permanent'
+  | 'skipped_preferences'
+  | 'skipped_no_tokens'
+  | 'skipped_duplicate'
+  | 'skipped_unverified'
+  | 'skipped_rate_limited';
+
+export interface NotificationAlertCategoryPreferences {
+  match: boolean;
+  deadline: boolean;
+  corrigendum: boolean;
+  status_change: boolean;
+}
+
+export interface NotificationChannelPreferences {
+  inApp: boolean;
+  push: boolean;
+  dailyDigest: boolean;
+}
+
+/**
+ * Canonical backend notification preference model (Major Phase 4.15).
+ * Backward-compatible: missing fields resolve to safe defaults without mutating
+ * or overwriting existing user profile documents.
+ *
+ * NOTE: Client-editable UI controls for fields beyond `profile.preferredCategories`
+ * require a future UI update and matching `firestore.rules` allowlist change.
+ */
+export interface UserNotificationPreferenceModel {
+  notificationsEnabled: boolean;
+  dailyDigestEnabled: boolean;
+  preferredRecruitmentCategories?: RecruitmentCategory[];
+  preferredLevels?: Array<'Central' | 'State' | 'District'>;
+  preferredStates?: string[];
+  minQualificationFilter?: Exclude<EducationLevel, ''>;
+  includePotentiallyEligible: boolean;
+  includeInsufficientInformation: boolean;
+  alertCategories: NotificationAlertCategoryPreferences;
+  channels: NotificationChannelPreferences;
+  maxAlertsPerDay: number;
+}
+
+export interface NotificationDeliveryAttemptRecord {
+  alertId: string;
+  userId: string;
+  jobId?: string;
+  category?: DailyUserAlert['category'] | 'daily_digest';
+  channel: NotificationDeliveryChannel;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  executionId?: string;
+  firstAttemptedAt: string;
+  lastAttemptedAt: string;
+  deliveredAt?: string;
+  deliveredTokenKeys?: string[];
+  ambiguousTokenKeys?: string[];
+  deliveryGuarantee?: 'at_least_once' | 'dry_run';
+  errorClass?: NotificationFailureClass;
+  errorCode?: string;
+  updatedAt: string;
+}
+
+export interface NotificationDeliveryStatusUpdate {
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  attemptedAt: string;
+  deliveredAt?: string;
+  deliveredTokenKeys?: string[];
+  ambiguousTokenKeys?: string[];
+  errorClass?: NotificationFailureClass;
+  errorCode?: string;
+  executionId?: string;
+}
+
+export interface NotificationLedgerRecord {
+  ledgerId: string;
+  userId: string;
+  alertId: string;
+  jobId: string;
+  category: DailyUserAlert['category'] | 'daily_digest';
+  channel: NotificationDeliveryChannel;
+  status: NotificationDeliveryStatus;
+  attempts: number;
+  executionId?: string;
+  firstAttemptedAt: string;
+  lastAttemptedAt: string;
+  deliveredAt?: string;
+  deliveredTokenKeys?: string[];
+  ambiguousTokenKeys?: string[];
+  deliveryGuarantee?: 'at_least_once' | 'dry_run';
+  errorClass?: NotificationFailureClass;
+  errorCode?: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Set strictly on resolved terminal/delivered records; omitted on unresolved/partial/ambiguous records. */
+  retentionExpiresAt?: string;
+}
+
+export interface NotificationLedgerUpdate extends NotificationDeliveryStatusUpdate {
+  jobId: string;
+  category: DailyUserAlert['category'] | 'daily_digest';
+  channel: NotificationDeliveryChannel;
+  deliveryGuarantee?: 'at_least_once' | 'dry_run';
+  retentionDays?: number;
+}
+
+export interface DailyDigestItem {
+  alertId: string;
+  jobId: string;
+  category: DailyUserAlert['category'];
+  priority: DailyUserAlert['priority'];
+  title: string;
+  officialUrl: string;
+  matchClassification?: DailyUserAlert['matchClassification'];
+}
+
+export interface DailyDigestSummary {
+  digestId: string;
+  userId: string;
+  date: string;
+  generatedAt: string;
+  channel: 'daily_digest';
+  counts: {
+    total: number;
+    matches: number;
+    deadlines: number;
+    corrigenda: number;
+    statusChanges: number;
+  };
+  items: DailyDigestItem[];
+  deliveryStatus: 'pending' | 'dry_run' | 'skipped_preferences';
+}
+
 export interface DailyUserAlert {
   id: string;
   userId: string;
@@ -563,6 +722,19 @@ export interface DailyUserAlert {
   isDemo: boolean;
   read: boolean;
   createdAt: string;
+  /** Optional Phase 4.15 metadata — omitted or defaulted cleanly for legacy alerts. */
+  matchClassification?: 'eligible' | 'potentially_eligible' | 'ineligible' | 'insufficient_information';
+  channels?: NotificationDeliveryChannel[];
+  deliveryStatus?: NotificationDeliveryStatus;
+  deliveryAttempts?: number;
+  firstAttemptedAt?: string;
+  lastAttemptedAt?: string;
+  deliveredAt?: string;
+  deliveredTokenKeys?: string[];
+  ambiguousTokenKeys?: string[];
+  lastDeliveryErrorClass?: NotificationFailureClass;
+  lastDeliveryErrorCode?: string;
+  updatedAt?: string;
 }
 
 export interface RegisteredUserRecord {
@@ -570,6 +742,8 @@ export interface RegisteredUserRecord {
   profile: StudentProfile;
   trackedStages?: Record<string, { stage: string; reminderEnabled: boolean }>;
   existingAlertIds?: Set<string>;
+  notificationLedger?: NotificationLedgerRecord[];
+  notificationPreferences?: Partial<UserNotificationPreferenceModel>;
 }
 
 /**
@@ -590,6 +764,20 @@ export interface ScannerRepository {
   saveOriginalSnapshot?(snapshot: OriginalJobSnapshot): Promise<void>;
   listRegisteredUsers?(): Promise<RegisteredUserRecord[]>;
   saveUserAlerts?(alerts: DailyUserAlert[]): Promise<number>;
+  /** Optional transactional delivery-status updater preserving user read/unread state. */
+  recordAlertDeliveryStatus?(
+    userId: string,
+    alertId: string,
+    update: NotificationDeliveryStatusUpdate
+  ): Promise<{ updated: boolean; reason?: string }>;
+  /** Optional server-managed persistent notification ledger independent of `/users/{uid}/notifications`. */
+  recordNotificationLedgerStatus?(
+    userId: string,
+    alertId: string,
+    update: NotificationLedgerUpdate
+  ): Promise<{ updated: boolean; ledgerId?: string; reason?: string }>;
+  listNotificationLedgerEntries?(userId: string, maxItems?: number): Promise<NotificationLedgerRecord[]>;
+  cleanupNotificationLedger?(now?: Date, maxDeletes?: number): Promise<{ deletedCount: number; skippedUnresolved: number }>;
   /** Optional persistent queue for two-hop detail URLs deferred beyond per-run cap. */
   listDeferredDetailUrls?(sourceId: string): Promise<string[]>;
   saveDeferredDetailUrls?(sourceId: string, urls: string[]): Promise<void>;
@@ -624,4 +812,6 @@ export interface ScannerRepository {
   getSourceHealth?(sourceId: string): Promise<SourceHealthSnapshot | null>;
   saveSourceHealth?(snapshot: SourceHealthSnapshot): Promise<void>;
   listSourceHealth?(): Promise<SourceHealthSnapshot[]>;
+  /** Optional scoped repository wrapper enforcing transactional fencing on every mutating operation. */
+  withExecutionFence?(fence: ExecutionFenceContext): ScannerRepository;
 }

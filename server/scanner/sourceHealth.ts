@@ -63,7 +63,15 @@ export interface SourceRunOutcomeInput {
   observedAt: string;
   isManualOnly?: boolean;
   isInactive?: boolean;
-  robotsStatus?: 'allowed_200' | 'missing_404_allowed' | 'blocked_403' | 'blocked_418' | 'server_error_5xx' | 'timeout_or_error' | 'not_checked';
+  robotsStatus?:
+    | 'allowed_200'
+    | 'missing_404_allowed'
+    | 'blocked_403'
+    | 'blocked_418'
+    | 'access_restricted'
+    | 'server_error_5xx'
+    | 'timeout_or_error'
+    | 'not_checked';
   httpStatus?: number | null;
   captchaOrAuthDetected?: boolean;
   allowlistBlocked?: boolean;
@@ -100,6 +108,13 @@ export function classifySourceHealthFromOutcome(input: SourceRunOutcomeInput): {
       reason: input.reason || 'Source is inactive/non-listing directory.',
     };
   }
+  if (input.robotsStatus === 'access_restricted') {
+    return {
+      state: 'access_restricted',
+      isTransient: false,
+      reason: input.reason || `Automated robots.txt check access restricted (status=${input.httpStatus ?? 'restricted'}).`,
+    };
+  }
   if (input.robotsStatus === 'blocked_403' || input.robotsStatus === 'blocked_418' || input.httpStatus === 418) {
     return {
       state: 'robots_denied',
@@ -107,7 +122,7 @@ export function classifySourceHealthFromOutcome(input: SourceRunOutcomeInput): {
       reason: input.reason || `Automated access denied by policy/robots (status=${input.httpStatus ?? input.robotsStatus}).`,
     };
   }
-  if (input.captchaOrAuthDetected || input.httpStatus === 401 || input.httpStatus === 403) {
+  if (input.captchaOrAuthDetected || input.httpStatus === 401 || input.httpStatus === 403 || input.httpStatus === 451) {
     return {
       state: 'access_restricted',
       isTransient: false,

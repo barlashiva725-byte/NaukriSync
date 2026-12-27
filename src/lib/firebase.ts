@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
+  enableNetwork,
   getDocFromServer,
   initializeFirestore,
 } from 'firebase/firestore';
@@ -13,16 +14,12 @@ const app = initializeApp(firebaseConfig);
 // Force HTTP long polling in browser environments (this app uses one-time reads/writes,
 // no onSnapshot listeners) so restrictive proxies, VPNs, extensions, or preview iframes
 // do not stall WebChannel streaming for 10s and trip client-is-offline errors.
+// Use Firestore's default 30s long-polling timeout (avoid shortening to 15s).
 const isBrowser = typeof window !== 'undefined';
 export const db = initializeFirestore(
   app,
   {
-    ...(isBrowser
-      ? {
-          experimentalForceLongPolling: true,
-          experimentalLongPollingOptions: { timeoutSeconds: 15 },
-        }
-      : {}),
+    ...(isBrowser ? { experimentalForceLongPolling: true } : {}),
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -83,8 +80,9 @@ export function handleFirestoreError(
 }
 
 let inFlightConnectionTest: Promise<boolean> | null = null;
+let inFlightReconnect: Promise<void> | null = null;
 
-function isOfflineConnectionError(error: unknown): boolean {
+export function isOfflineConnectionError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
   const code =
@@ -96,8 +94,30 @@ function isOfflineConnectionError(error: unknown): boolean {
     code === 'deadline-exceeded' ||
     message.includes('client is offline') ||
     message.includes("backend didn't respond") ||
+    message.includes('could not reach cloud firestore') ||
     message.includes('timeout')
   );
+}
+
+export function reconnectFirestore(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return Promise.resolve();
+  }
+  if (inFlightReconnect) return inFlightReconnect;
+  inFlightReconnect = enableNetwork(db)
+    .catch(() => {
+      // Ignore network wake failures; callers handle retry/error display cleanly.
+    })
+    .finally(() => {
+      inFlightReconnect = null;
+    });
+  return inFlightReconnect;
+}
+
+if (isBrowser) {
+  window.addEventListener('online', () => {
+    void reconnectFirestore();
+  });
 }
 
 export function testConnection(): Promise<boolean> {
@@ -115,6 +135,7 @@ export function testConnection(): Promise<boolean> {
           return true;
         }
         if (i < delaysMs.length) {
+          await reconnectFirestore();
           await new Promise((resolve) => setTimeout(resolve, delaysMs[i]));
           continue;
         }

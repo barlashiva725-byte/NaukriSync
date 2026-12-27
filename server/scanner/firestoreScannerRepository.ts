@@ -28,6 +28,12 @@ import {
   type DeferredUrlEntry,
   type DeferredUrlQueueSaveResult,
   type ExecutionCooldownState,
+  type ExecutionFenceContext,
+  type NotificationDeliveryChannel,
+  type NotificationDeliveryStatus,
+  type NotificationDeliveryStatusUpdate,
+  type NotificationLedgerRecord,
+  type NotificationLedgerUpdate,
   type OriginalJobSnapshot,
   type RegisteredUserRecord,
   type ReleaseLockResult,
@@ -36,6 +42,7 @@ import {
   type ScannerRepository,
   type ScanRunRecord,
   type ScanSourceRecord,
+  type UserNotificationPreferenceModel,
 } from './scannerConfig';
 import { computeBackoffDelayMs, redactSensitiveText } from './retryPolicy';
 import type { SourceHealthSnapshot } from './sourceHealth';
@@ -120,6 +127,8 @@ export interface FirestoreRepositoryOptions {
   jitterRatio?: number;
   randomFn?: () => number;
   sleepFn?: (ms: number) => Promise<void>;
+  /** Optional active execution fence enforced transactionally on every protected mutation. */
+  fence?: ExecutionFenceContext;
 }
 
 const VALID_VERIFICATION_STATUSES = new Set<JobNotification['verificationStatus']>([
@@ -243,6 +252,132 @@ export function projectEligibilityProfile(raw: Record<string, unknown>): Student
   };
 }
 
+const SAFE_PATH_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_TOKEN_KEY_RE = /^t_[a-zA-Z0-9_-]{1,32}$/;
+const UNRESOLVED_LEDGER_STATUSES = new Set<NotificationDeliveryStatus>([
+  'pending',
+  'partial',
+  'failed_retryable',
+]);
+const DEFAULT_LEDGER_RETENTION_DAYS = 90;
+
+function isSafePathId(id: string | undefined): id is string {
+  return typeof id === 'string' && SAFE_PATH_ID_RE.test(id);
+}
+
+/**
+ * Deterministic, PII-free document ID for the server-managed persistent notification
+ * ledger, scoped strictly by `(userId, channel, alertId)`.
+ */
+export function buildNotificationLedgerDocId(
+  userId: string,
+  channel: NotificationDeliveryChannel,
+  alertId: string
+): string {
+  const hash = createHash('sha256')
+    .update(`${userId}\0${channel}\0${alertId}`)
+    .digest('hex')
+    .slice(0, 40);
+  return `nl_${hash}`;
+}
+
+function sanitizeHashedTokenKeys(prev: unknown, next: string[] | undefined): string[] | undefined {
+  const merged = new Set<string>();
+  const addFrom = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const k of arr) {
+      if (typeof k === 'string' && SAFE_TOKEN_KEY_RE.test(k)) {
+        merged.add(k);
+      }
+    }
+  };
+  addFrom(prev);
+  addFrom(next);
+  return merged.size > 0 ? Array.from(merged).slice(0, 500) : undefined;
+}
+
+function isValidIsoTimestamp(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0 && !Number.isNaN(Date.parse(v));
+}
+
+/**
+ * Safely projects optional `notificationPreferences` from a raw `/users/{uid}` doc.
+ * Returns `undefined` when absent so existing user profiles are never silently altered
+ * or fabricated. Does not require any immediate `firestore.rules` change.
+ */
+export function projectNotificationPreferences(
+  raw: Record<string, unknown>
+): Partial<UserNotificationPreferenceModel> | undefined {
+  const np = raw.notificationPreferences;
+  if (!np || typeof np !== 'object' || Array.isArray(np)) {
+    return undefined;
+  }
+  const rec = np as Record<string, unknown>;
+  const out: Partial<UserNotificationPreferenceModel> = {};
+
+  if (typeof rec.notificationsEnabled === 'boolean') {
+    out.notificationsEnabled = rec.notificationsEnabled;
+  }
+  if (typeof rec.dailyDigestEnabled === 'boolean') {
+    out.dailyDigestEnabled = rec.dailyDigestEnabled;
+  }
+  if (typeof rec.includePotentiallyEligible === 'boolean') {
+    out.includePotentiallyEligible = rec.includePotentiallyEligible;
+  }
+  if (typeof rec.includeInsufficientInformation === 'boolean') {
+    out.includeInsufficientInformation = rec.includeInsufficientInformation;
+  }
+  if (Array.isArray(rec.preferredRecruitmentCategories)) {
+    out.preferredRecruitmentCategories = rec.preferredRecruitmentCategories.filter(
+      (c): c is NonNullable<UserNotificationPreferenceModel['preferredRecruitmentCategories']>[number] =>
+        typeof c === 'string' && c.trim().length > 0
+    );
+  }
+  if (Array.isArray(rec.preferredLevels)) {
+    out.preferredLevels = rec.preferredLevels.filter(
+      (l): l is 'Central' | 'State' | 'District' => l === 'Central' || l === 'State' || l === 'District'
+    );
+  }
+  if (Array.isArray(rec.preferredStates)) {
+    out.preferredStates = rec.preferredStates
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .slice(0, 36);
+  }
+  if (
+    rec.minQualificationFilter === '10th' ||
+    rec.minQualificationFilter === '12th' ||
+    rec.minQualificationFilter === 'ITI' ||
+    rec.minQualificationFilter === 'Diploma' ||
+    rec.minQualificationFilter === 'Graduate' ||
+    rec.minQualificationFilter === 'Postgraduate' ||
+    rec.minQualificationFilter === 'Doctorate'
+  ) {
+    out.minQualificationFilter = rec.minQualificationFilter;
+  }
+  if (rec.alertCategories && typeof rec.alertCategories === 'object' && !Array.isArray(rec.alertCategories)) {
+    const ac = rec.alertCategories as Record<string, unknown>;
+    out.alertCategories = {
+      match: ac.match !== false,
+      deadline: ac.deadline !== false,
+      corrigendum: ac.corrigendum !== false,
+      status_change: ac.status_change !== false,
+    };
+  }
+  if (rec.channels && typeof rec.channels === 'object' && !Array.isArray(rec.channels)) {
+    const ch = rec.channels as Record<string, unknown>;
+    out.channels = {
+      inApp: ch.inApp !== false,
+      push: ch.push !== false,
+      dailyDigest: ch.dailyDigest !== false,
+    };
+  }
+  if (typeof rec.maxAlertsPerDay === 'number' && Number.isFinite(rec.maxAlertsPerDay)) {
+    out.maxAlertsPerDay = Math.max(1, Math.min(Math.floor(rec.maxAlertsPerDay), 50));
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Sanitizes a job record before persisting to Firestore so string bounds and
  * history caps stay aligned with `firestore.rules` (`isValidJobRecord`).
@@ -299,6 +434,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
   private readonly jitterRatio: number;
   private readonly randomFn?: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly fence: ExecutionFenceContext | null;
   private _lastUsersTruncated = false;
 
   constructor(
@@ -317,6 +453,95 @@ export class FirestoreScannerRepository implements ScannerRepository {
     this.randomFn = options?.randomFn;
     this.sleepFn =
       options?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+    if (options?.fence) {
+      const safeOwner = options.fence.ownerId?.trim();
+      if (!safeOwner) {
+        throw new Error('INVALID_FENCE_CONTEXT: ownerId is required for execution fencing.');
+      }
+      if (!Number.isInteger(options.fence.fencingToken) || options.fence.fencingToken < 1) {
+        throw new Error(
+          `INVALID_FENCE_CONTEXT: fencingToken must be a positive integer (received ${String(options.fence.fencingToken)}).`
+        );
+      }
+      this.fence = {
+        lockKey: options.fence.lockKey?.trim() || SCANNER_CONFIG.automation.defaultLockKey,
+        ownerId: safeOwner,
+        fencingToken: options.fence.fencingToken,
+        ...(options.fence.nowFn ? { nowFn: options.fence.nowFn } : {}),
+      };
+    } else {
+      this.fence = null;
+    }
+  }
+
+  /**
+   * Returns a scoped repository instance sharing the same Firestore client and
+   * options, bound to the provided execution fence. Every protected mutation
+   * verifies lock ownership, ownerId, fencingToken, and lease validity inside
+   * a Firestore transaction before committing writes.
+   */
+  withExecutionFence(fence: ExecutionFenceContext): FirestoreScannerRepository {
+    // Fail closed immediately if the underlying client cannot execute atomic transactions
+    this.assertTransactionalClient();
+    return new FirestoreScannerRepository(this.db, this.timestamps, {
+      userPageSize: this.userPageSize,
+      maxUsersPerRun: this.maxUsersPerRun,
+      fallbackToStaticSources: this.fallbackToStaticSources,
+      onlyAutomatableFallback: this.onlyAutomatableFallback,
+      maxRetries: this.maxRetries,
+      baseBackoffMs: this.baseBackoffMs,
+      maxBackoffMs: this.maxBackoffMs,
+      jitterRatio: this.jitterRatio,
+      randomFn: this.randomFn,
+      sleepFn: this.sleepFn,
+      fence,
+    });
+  }
+
+  private getFenceNowDate(): Date {
+    return this.fence?.nowFn ? this.fence.nowFn() : this.timestamps.now().toDate();
+  }
+
+  private isFencingOrLockError(err: unknown): boolean {
+    if (!(err instanceof Error)) return false;
+    return (
+      err.message.includes('EXECUTION_CANCELLED: fencing check failed') ||
+      err.message.includes('LOCK_UNAVAILABLE:')
+    );
+  }
+
+  private async assertFenceInTransaction(tx: FirestoreTransactionLike, nowMs: number): Promise<void> {
+    const fence = this.fence;
+    if (!fence) return;
+    const safeKey = this.sanitizeDocId(fence.lockKey || SCANNER_CONFIG.automation.defaultLockKey, 'lock');
+    const lockRef = this.db.collection(this.cols.scanExecutionLocks).doc(safeKey);
+    const snap = await tx.get(lockRef);
+    if (!snap.exists) {
+      throw new Error(
+        `EXECUTION_CANCELLED: fencing check failed — lock "${safeKey}" no longer exists (owner=${fence.ownerId}, token=${fence.fencingToken}).`
+      );
+    }
+    const current = this.parseStoredLock(snap.data());
+    if (!current) {
+      throw new Error(
+        `EXECUTION_CANCELLED: fencing check failed — lock "${safeKey}" metadata is invalid.`
+      );
+    }
+    if (current.ownerId !== fence.ownerId) {
+      throw new Error(
+        `EXECUTION_CANCELLED: fencing check failed — lock "${safeKey}" is held by another owner (expected=${fence.ownerId}, actual=${current.ownerId}).`
+      );
+    }
+    if (current.fencingToken !== fence.fencingToken) {
+      throw new Error(
+        `EXECUTION_CANCELLED: fencing check failed — fencing token mismatch for "${safeKey}" (expected=${fence.fencingToken}, actual=${current.fencingToken}).`
+      );
+    }
+    if (current.expiresAtMs <= nowMs) {
+      throw new Error(
+        `EXECUTION_CANCELLED: fencing check failed — lock lease expired for "${safeKey}" (expiresAt=${current.expiresAt}, token=${fence.fencingToken}).`
+      );
+    }
   }
 
   get lastUsersTruncated(): boolean {
@@ -396,8 +621,33 @@ export class FirestoreScannerRepository implements ScannerRepository {
   }
 
   async upsertJob(job: JobNotification, contentHash: string): Promise<void> {
-    const nowTs = this.timestamps.now();
     const jobRef = this.db.collection(this.cols.jobs).doc(job.id);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          const nowTs = this.timestamps.fromDate(nowDate);
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          const existing = await tx.get(jobRef);
+          const existingCreated = existing.exists ? existing.data()?.createdAt : undefined;
+          const createdAtTs = isTimestampLike(existingCreated) ? existingCreated : nowTs;
+          const payload = sanitizeJobPayload(job, createdAtTs, nowTs);
+          tx.set(jobRef, payload, { merge: true });
+          if (contentHash) {
+            const hashRef = this.db.collection(this.cols.jobHashes).doc(contentHash);
+            tx.set(hashRef, {
+              jobId: job.id,
+              sourceId: job.sourceId,
+              updatedAt: nowTs,
+            });
+          }
+        })
+      );
+      return;
+    }
+
+    const nowTs = this.timestamps.now();
     const existing = await this.withRetry(() => jobRef.get());
     const existingCreated = existing.exists ? existing.data()?.createdAt : undefined;
     const createdAtTs = isTimestampLike(existingCreated) ? existingCreated : nowTs;
@@ -422,6 +672,20 @@ export class FirestoreScannerRepository implements ScannerRepository {
 
   async recordScanRun(run: ScanRunRecord): Promise<void> {
     const runRef = this.db.collection(this.cols.scanRuns).doc(run.runId);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          tx.set(runRef, {
+            ...run,
+            recordedAt: this.timestamps.fromDate(nowDate),
+          });
+        })
+      );
+      return;
+    }
     await this.withRetry(() =>
       runRef.set({
         ...run,
@@ -444,6 +708,24 @@ export class FirestoreScannerRepository implements ScannerRepository {
   async saveAmendment(record: AmendmentRecord): Promise<void> {
     const docId = this.toAmendmentDocId(record.amendmentKey);
     const ref = this.db.collection(this.cols.scanAmendments).doc(docId);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          tx.set(
+            ref,
+            {
+              ...record,
+              updatedAt: this.timestamps.fromDate(nowDate),
+            },
+            { merge: true }
+          );
+        })
+      );
+      return;
+    }
     await this.withRetry(() =>
       ref.set(
         {
@@ -467,6 +749,23 @@ export class FirestoreScannerRepository implements ScannerRepository {
       throw new Error(`Invalid snapshot jobId: ${String(snapshot.jobId).slice(0, 40)}`);
     }
     const ref = this.db.collection(this.cols.scanOriginalSnapshots).doc(snapshot.jobId);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          const existing = await tx.get(ref);
+          // Snapshots are strictly immutable once captured for a jobId.
+          if (existing.exists) return;
+          tx.set(ref, {
+            ...snapshot,
+            recordedAt: this.timestamps.fromDate(nowDate),
+          });
+        })
+      );
+      return;
+    }
     try {
       await this.withRetry(() =>
         ref.create({
@@ -514,11 +813,15 @@ export class FirestoreScannerRepository implements ScannerRepository {
           };
         }
 
+        const notificationPreferences = projectNotificationPreferences(raw);
+        const notificationLedger = await this.listNotificationLedgerEntries(userDoc.id, 500);
         results.push({
           uid: userDoc.id,
           profile: projectEligibilityProfile(raw),
           trackedStages,
           existingAlertIds: new Set(notifSnap.docs.map((d) => d.id)),
+          ...(notificationLedger.length > 0 ? { notificationLedger } : {}),
+          ...(notificationPreferences ? { notificationPreferences } : {}),
         });
       }
 
@@ -547,7 +850,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
 
     for (const alert of alerts) {
       if (alert.isDemo) continue;
-      if (!alert.userId || !alert.id) {
+      if (!isSafePathId(alert.userId) || !isSafePathId(alert.id)) {
         failedAlertIds.push(alert.id || 'unknown');
         continue;
       }
@@ -557,20 +860,63 @@ export class FirestoreScannerRepository implements ScannerRepository {
         .collection(this.cols.notificationsSubcollection)
         .doc(alert.id);
 
+      const safeDeliveryStatus = alert.deliveryStatus ?? 'pending';
+      const safeDeliveryAttempts =
+        typeof alert.deliveryAttempts === 'number' && Number.isFinite(alert.deliveryAttempts)
+          ? Math.max(0, Math.floor(alert.deliveryAttempts))
+          : 0;
+
       try {
-        await this.withRetry(() =>
-          alertRef.create({
-            ...alert,
-            title: alert.title.slice(0, 200),
-            message: alert.message.slice(0, 1000),
-            reasons: alert.reasons.slice(0, 8),
-            read: false,
-            createdAt: nowTs,
-            updatedAt: nowTs,
-          })
-        );
-        createdAlerts.push(alert);
+        if (this.fence) {
+          const runTx = this.assertTransactionalClient();
+          const result = await this.withRetry(() =>
+            runTx(async (tx) => {
+              const nowDate = this.getFenceNowDate();
+              const txNowTs = this.timestamps.fromDate(nowDate);
+              await this.assertFenceInTransaction(tx, nowDate.getTime());
+              const existing = await tx.get(alertRef);
+              if (existing.exists) {
+                return 'duplicate' as const;
+              }
+              tx.set(alertRef, {
+                ...alert,
+                title: alert.title.slice(0, 200),
+                message: alert.message.slice(0, 1000),
+                reasons: alert.reasons.slice(0, 8),
+                read: false,
+                deliveryStatus: safeDeliveryStatus,
+                deliveryAttempts: safeDeliveryAttempts,
+                createdAt: txNowTs,
+                updatedAt: txNowTs,
+              });
+              return 'created' as const;
+            })
+          );
+          if (result === 'duplicate') {
+            duplicatesSkipped++;
+          } else {
+            createdAlerts.push(alert);
+          }
+        } else {
+          await this.withRetry(() =>
+            alertRef.create({
+              ...alert,
+              title: alert.title.slice(0, 200),
+              message: alert.message.slice(0, 1000),
+              reasons: alert.reasons.slice(0, 8),
+              read: false,
+              deliveryStatus: safeDeliveryStatus,
+              deliveryAttempts: safeDeliveryAttempts,
+              createdAt: nowTs,
+              updatedAt: nowTs,
+            })
+          );
+          createdAlerts.push(alert);
+        }
       } catch (err) {
+        if (this.isFencingOrLockError(err)) {
+          throw err;
+        }
         if (isAlreadyExistsError(err)) {
           duplicatesSkipped++;
         } else {
@@ -580,6 +926,360 @@ export class FirestoreScannerRepository implements ScannerRepository {
     }
 
     return { savedCount: createdAlerts.length, createdAlerts, failedAlertIds, duplicatesSkipped };
+  }
+
+  /**
+   * Transactionally updates delivery tracking metadata on an existing notification
+   * document WITHOUT modifying `read`/`updatedAt` state, without leaking across users,
+   * without regressing `delivered` or `partial` alerts, and requiring a valid `deliveredAt`
+   * timestamp for `delivered` status.
+   */
+  async recordAlertDeliveryStatus(
+    userId: string,
+    alertId: string,
+    update: NotificationDeliveryStatusUpdate
+  ): Promise<{ updated: boolean; reason?: string }> {
+    if (!isSafePathId(userId) || !isSafePathId(alertId)) {
+      return { updated: false, reason: 'invalid_id' };
+    }
+    const isValidIsoTimestamp = (v: unknown): v is string =>
+      typeof v === 'string' && v.trim().length > 0 && !Number.isNaN(Date.parse(v));
+
+    if (update.status === 'delivered' && !isValidIsoTimestamp(update.deliveredAt)) {
+      return { updated: false, reason: 'missing_delivered_at' };
+    }
+
+    const alertRef = this.db
+      .collection(this.cols.users)
+      .doc(userId)
+      .collection(this.cols.notificationsSubcollection)
+      .doc(alertId);
+
+    const mergeTokenKeys = (prev: unknown, next: string[] | undefined): string[] | undefined => {
+      const merged = new Set<string>();
+      if (Array.isArray(prev)) {
+        for (const k of prev) {
+          if (typeof k === 'string' && k.length > 0 && k.length <= 64) merged.add(k);
+        }
+      }
+      if (Array.isArray(next)) {
+        for (const k of next) {
+          if (typeof k === 'string' && k.length > 0 && k.length <= 64) merged.add(k);
+        }
+      }
+      return merged.size > 0 ? Array.from(merged).slice(0, 500) : undefined;
+    };
+
+    const applyUpdate = (
+      existingData: Record<string, unknown>,
+      nowIso: string
+    ): { ok: true; patch: Record<string, unknown> } | { ok: false; reason: string } => {
+      if (typeof existingData.userId === 'string' && existingData.userId !== userId) {
+        return { ok: false, reason: 'owner_mismatch' };
+      }
+      const currentStatus = typeof existingData.deliveryStatus === 'string' ? existingData.deliveryStatus : '';
+      if (currentStatus === 'delivered' && update.status !== 'delivered') {
+        return { ok: false, reason: 'already_delivered' };
+      }
+      if (
+        currentStatus === 'partial' &&
+        update.status !== 'partial' &&
+        update.status !== 'delivered'
+      ) {
+        return { ok: false, reason: 'cannot_regress_partial' };
+      }
+      const prevAttempts =
+        typeof existingData.deliveryAttempts === 'number' && Number.isFinite(existingData.deliveryAttempts)
+          ? Math.max(0, Math.floor(existingData.deliveryAttempts))
+          : 0;
+      const safeAttempts = Math.max(prevAttempts, Math.max(0, Math.floor(update.attempts)));
+      const firstAttemptedAt =
+        typeof existingData.firstAttemptedAt === 'string' && existingData.firstAttemptedAt
+          ? existingData.firstAttemptedAt
+          : update.attemptedAt;
+      const allowDeliveredAt = update.status === 'delivered' || update.status === 'partial';
+      const patch: Record<string, unknown> = {
+        deliveryStatus: update.status,
+        deliveryAttempts: safeAttempts,
+        firstAttemptedAt,
+        lastAttemptedAt: update.attemptedAt,
+        deliveryUpdatedAt: nowIso,
+      };
+      if (allowDeliveredAt && isValidIsoTimestamp(update.deliveredAt)) {
+        patch.deliveredAt = update.deliveredAt;
+      }
+      const mergedDelivered = mergeTokenKeys(existingData.deliveredTokenKeys, update.deliveredTokenKeys);
+      if (mergedDelivered) {
+        patch.deliveredTokenKeys = mergedDelivered;
+      }
+      const mergedAmbiguous = mergeTokenKeys(existingData.ambiguousTokenKeys, update.ambiguousTokenKeys);
+      if (mergedAmbiguous) {
+        patch.ambiguousTokenKeys = mergedAmbiguous;
+      }
+      if (update.errorClass) {
+        patch.lastDeliveryErrorClass = update.errorClass;
+      }
+      if (update.errorCode) {
+        patch.lastDeliveryErrorCode = redactSensitiveText(update.errorCode, 80);
+      }
+      return { ok: true, patch };
+    };
+
+    if (this.fence || typeof this.db.runTransaction === 'function') {
+      const runTx = this.assertTransactionalClient();
+      return this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          if (this.fence) {
+            await this.assertFenceInTransaction(tx, nowDate.getTime());
+          }
+          const snap = await tx.get(alertRef);
+          if (!snap.exists) {
+            return { updated: false, reason: 'not_found' };
+          }
+          const data = snap.data() ?? {};
+          const outcome = applyUpdate(data, nowDate.toISOString());
+          if (!outcome.ok) {
+            return { updated: false, reason: outcome.reason };
+          }
+          tx.update(alertRef, outcome.patch);
+          return { updated: true };
+        })
+      );
+    }
+
+    const snap = await this.withRetry(() => alertRef.get());
+    if (!snap.exists) return { updated: false, reason: 'not_found' };
+    const data = snap.data() ?? {};
+    const outcome = applyUpdate(data, this.timestamps.now().toDate().toISOString());
+    if (!outcome.ok) return { updated: false, reason: outcome.reason };
+    await this.withRetry(() => alertRef.update(outcome.patch));
+    return { updated: true };
+  }
+
+  /**
+   * Atomically records a minimal, PII-free, user-scoped entry in the server-managed
+   * `notificationDeliveryLedger` collection (independent of `/users/{uid}/notifications`).
+   * Enforces safe path IDs, hashed token keys only, strict user ownership, forward-only
+   * status transitions (`delivered` and `partial` cannot regress), valid `deliveredAt`
+   * requirement, bounded retention strictly on resolved records, and Phase 4.14 fencing.
+   */
+  async recordNotificationLedgerStatus(
+    userId: string,
+    alertId: string,
+    update: NotificationLedgerUpdate
+  ): Promise<{ updated: boolean; ledgerId?: string; reason?: string }> {
+    if (!isSafePathId(userId) || !isSafePathId(alertId) || !isSafePathId(update.jobId)) {
+      return { updated: false, reason: 'invalid_id' };
+    }
+    if (update.status === 'delivered' && !isValidIsoTimestamp(update.deliveredAt)) {
+      return { updated: false, reason: 'missing_delivered_at' };
+    }
+
+    const ledgerId = buildNotificationLedgerDocId(userId, update.channel, alertId);
+    const ref = this.db.collection(this.cols.notificationDeliveryLedger).doc(ledgerId);
+    const retentionDays = Math.min(
+      Math.max(Math.floor(update.retentionDays ?? DEFAULT_LEDGER_RETENTION_DAYS), 7),
+      365
+    );
+
+    const buildRecord = (
+      existingData: Record<string, unknown> | undefined,
+      nowDate: Date
+    ): { ok: true; record: Record<string, unknown> } | { ok: false; reason: string } => {
+      const nowIso = nowDate.toISOString();
+      if (existingData) {
+        if (existingData.userId !== userId || existingData.channel !== update.channel) {
+          return { ok: false, reason: 'owner_mismatch' };
+        }
+        const currentStatus = typeof existingData.status === 'string' ? existingData.status : '';
+        if (currentStatus === 'delivered' && update.status !== 'delivered') {
+          return { ok: false, reason: 'already_delivered' };
+        }
+        if (
+          currentStatus === 'partial' &&
+          update.status !== 'partial' &&
+          update.status !== 'delivered'
+        ) {
+          return { ok: false, reason: 'cannot_regress_partial' };
+        }
+      }
+
+      const prevAttempts =
+        typeof existingData?.attempts === 'number' && Number.isFinite(existingData.attempts)
+          ? Math.max(0, Math.floor(existingData.attempts))
+          : 0;
+      const safeAttempts = Math.max(prevAttempts, Math.max(0, Math.floor(update.attempts)));
+      const firstAttemptedAt =
+        typeof existingData?.firstAttemptedAt === 'string' && existingData.firstAttemptedAt
+          ? existingData.firstAttemptedAt
+          : update.attemptedAt;
+      const createdAt =
+        typeof existingData?.createdAt === 'string' && existingData.createdAt
+          ? existingData.createdAt
+          : nowIso;
+      const allowDeliveredAt = update.status === 'delivered' || update.status === 'partial';
+      const deliveredTokenKeys = sanitizeHashedTokenKeys(
+        existingData?.deliveredTokenKeys,
+        update.deliveredTokenKeys
+      );
+      const ambiguousTokenKeys = sanitizeHashedTokenKeys(
+        existingData?.ambiguousTokenKeys,
+        update.ambiguousTokenKeys
+      );
+      const hasAmbiguous = Boolean(ambiguousTokenKeys && ambiguousTokenKeys.length > 0);
+      const isResolved =
+        !UNRESOLVED_LEDGER_STATUSES.has(update.status) && !hasAmbiguous;
+
+      const record: Record<string, unknown> = {
+        ledgerId,
+        userId,
+        alertId,
+        jobId: update.jobId.slice(0, 128),
+        category: update.category,
+        channel: update.channel,
+        status: update.status,
+        attempts: safeAttempts,
+        firstAttemptedAt,
+        lastAttemptedAt: update.attemptedAt,
+        createdAt,
+        updatedAt: nowIso,
+      };
+      if (update.executionId) {
+        record.executionId = redactSensitiveText(update.executionId, 80);
+      } else if (typeof existingData?.executionId === 'string') {
+        record.executionId = existingData.executionId;
+      }
+      if (allowDeliveredAt && isValidIsoTimestamp(update.deliveredAt)) {
+        record.deliveredAt = update.deliveredAt;
+      } else if (
+        allowDeliveredAt &&
+        typeof existingData?.deliveredAt === 'string' &&
+        isValidIsoTimestamp(existingData.deliveredAt)
+      ) {
+        record.deliveredAt = existingData.deliveredAt;
+      }
+      if (deliveredTokenKeys) {
+        record.deliveredTokenKeys = deliveredTokenKeys;
+      }
+      if (ambiguousTokenKeys) {
+        record.ambiguousTokenKeys = ambiguousTokenKeys;
+      }
+      if (update.deliveryGuarantee) {
+        record.deliveryGuarantee = update.deliveryGuarantee;
+      } else if (typeof existingData?.deliveryGuarantee === 'string') {
+        record.deliveryGuarantee = existingData.deliveryGuarantee;
+      }
+      if (update.errorClass) {
+        record.errorClass = update.errorClass;
+      }
+      if (update.errorCode) {
+        record.errorCode = redactSensitiveText(update.errorCode, 80);
+      }
+      // Bounded retention ONLY on resolved records; unresolved/partial/ambiguous never expire automatically
+      if (isResolved) {
+        record.retentionExpiresAt = new Date(
+          nowDate.getTime() + retentionDays * 86_400_000
+        ).toISOString();
+      }
+      return { ok: true, record };
+    };
+
+    const runTx = this.assertTransactionalClient();
+    return this.withRetry(() =>
+      runTx(async (tx) => {
+        const nowDate = this.getFenceNowDate();
+        if (this.fence) {
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+        }
+        const snap = await tx.get(ref);
+        const outcome = buildRecord(snap.exists ? snap.data() : undefined, nowDate);
+        if (!outcome.ok) {
+          return { updated: false, ledgerId, reason: outcome.reason };
+        }
+        tx.set(ref, outcome.record);
+        return { updated: true, ledgerId };
+      })
+    );
+  }
+
+  async listNotificationLedgerEntries(
+    userId: string,
+    maxItems = 500
+  ): Promise<NotificationLedgerRecord[]> {
+    if (!isSafePathId(userId)) return [];
+    const safeLimit = Math.min(Math.max(Math.floor(maxItems), 1), 500);
+    const snap = await this.withRetry(() =>
+      this.db
+        .collection(this.cols.notificationDeliveryLedger)
+        .where('userId', '==', userId)
+        .limit(safeLimit)
+        .get()
+    );
+    const out: NotificationLedgerRecord[] = [];
+    for (const doc of snap.docs) {
+      const d = doc.data();
+      if (!d || d.userId !== userId || typeof d.alertId !== 'string' || typeof d.channel !== 'string') {
+        continue;
+      }
+      out.push({
+        ...(d as unknown as NotificationLedgerRecord),
+        ledgerId: doc.id,
+      });
+    }
+    return out;
+  }
+
+  async cleanupNotificationLedger(
+    now: Date = new Date(),
+    maxDeletes = 100
+  ): Promise<{ deletedCount: number; skippedUnresolved: number }> {
+    const safeMax = Math.min(Math.max(Math.floor(maxDeletes), 1), 500);
+    const nowIso = now.toISOString();
+    const snap = await this.withRetry(() =>
+      this.db.collection(this.cols.notificationDeliveryLedger).limit(safeMax).get()
+    );
+    let deletedCount = 0;
+    let skippedUnresolved = 0;
+    const runTx = this.fence ? this.assertTransactionalClient() : null;
+
+    for (const doc of snap.docs) {
+      const d = doc.data() ?? {};
+      const status = typeof d.status === 'string' ? (d.status as NotificationDeliveryStatus) : 'pending';
+      const ambiguous = Array.isArray(d.ambiguousTokenKeys) ? d.ambiguousTokenKeys : [];
+      const expiresAt = typeof d.retentionExpiresAt === 'string' ? d.retentionExpiresAt : '';
+      if (UNRESOLVED_LEDGER_STATUSES.has(status) || ambiguous.length > 0 || !expiresAt) {
+        skippedUnresolved++;
+        continue;
+      }
+      if (expiresAt >= nowIso) continue;
+      const ref = this.db.collection(this.cols.notificationDeliveryLedger).doc(doc.id);
+      if (runTx) {
+        const outcome = await this.withRetry(() =>
+          runTx(async (tx): Promise<'deleted' | 'skipped' | 'missing'> => {
+            const nowDate = this.getFenceNowDate();
+            await this.assertFenceInTransaction(tx, nowDate.getTime());
+            const fresh = await tx.get(ref);
+            if (!fresh.exists) return 'missing';
+            const fd = fresh.data() ?? {};
+            const fs = typeof fd.status === 'string' ? (fd.status as NotificationDeliveryStatus) : 'pending';
+            const fAmb = Array.isArray(fd.ambiguousTokenKeys) ? fd.ambiguousTokenKeys : [];
+            const fExp = typeof fd.retentionExpiresAt === 'string' ? fd.retentionExpiresAt : '';
+            if (UNRESOLVED_LEDGER_STATUSES.has(fs) || fAmb.length > 0 || !fExp || fExp >= nowIso) {
+              return 'skipped';
+            }
+            tx.delete(ref);
+            return 'deleted';
+          })
+        );
+        if (outcome === 'deleted') deletedCount++;
+        else if (outcome === 'skipped') skippedUnresolved++;
+      } else {
+        await this.withRetry(() => ref.delete());
+        deletedCount++;
+      }
+    }
+    return { deletedCount, skippedUnresolved };
   }
 
   /**
@@ -651,13 +1351,25 @@ export class FirestoreScannerRepository implements ScannerRepository {
     let deleted = 0;
     for (let i = 0; i < uniqueIds.length; i += FIRESTORE_BATCH_LIMIT) {
       const chunk = uniqueIds.slice(i, i + FIRESTORE_BATCH_LIMIT);
-      await this.withRetry(async () => {
-        const batch = this.db.batch();
-        for (const id of chunk) {
-          batch.delete(col.doc(id));
-        }
-        await batch.commit();
-      });
+      if (this.fence) {
+        const runTx = this.assertTransactionalClient();
+        await this.withRetry(() =>
+          runTx(async (tx) => {
+            await this.assertFenceInTransaction(tx, this.getFenceNowDate().getTime());
+            for (const id of chunk) {
+              tx.delete(col.doc(id));
+            }
+          })
+        );
+      } else {
+        await this.withRetry(async () => {
+          const batch = this.db.batch();
+          for (const id of chunk) {
+            batch.delete(col.doc(id));
+          }
+          await batch.commit();
+        });
+      }
       deleted += chunk.length;
     }
     return deleted;
@@ -779,6 +1491,38 @@ export class FirestoreScannerRepository implements ScannerRepository {
   ): Promise<DeferredUrlQueueSaveResult> {
     const docId = this.sanitizeDocId(sourceId, 'src');
     const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      return this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          const nowTs = this.timestamps.fromDate(nowDate);
+          const nowIso = nowDate.toISOString();
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          const normalized = this.normalizeDeferredEntries(entries, nowIso);
+          const urls = normalized.queued.map((e) => e.url);
+          tx.set(
+            ref,
+            {
+              sourceId: sourceId.slice(0, 120),
+              urls,
+              entries: [...normalized.queued, ...normalized.terminal],
+              count: urls.length,
+              terminalCount: normalized.terminal.length,
+              truncatedCount: normalized.truncatedCount,
+              updatedAt: nowTs,
+            },
+            { merge: false }
+          );
+          return {
+            savedCount: urls.length,
+            truncatedCount: normalized.truncatedCount,
+            terminalCount: normalized.terminal.length,
+          };
+        })
+      );
+    }
+
     const nowTs = this.timestamps.now();
     const nowIso = nowTs.toDate().toISOString();
     const normalized = this.normalizeDeferredEntries(entries, nowIso);
@@ -817,9 +1561,11 @@ export class FirestoreScannerRepository implements ScannerRepository {
     const ref = this.db.collection(this.cols.scanDeferredUrls).doc(docId);
     return this.withRetry(() =>
       this.db.runTransaction!(async (tx) => {
+        const nowDate = this.fence ? this.getFenceNowDate() : this.timestamps.now().toDate();
+        const nowTs = this.timestamps.fromDate(nowDate);
+        const nowIso = nowDate.toISOString();
+        await this.assertFenceInTransaction(tx, nowDate.getTime());
         const snap = await tx.get(ref);
-        const nowTs = this.timestamps.now();
-        const nowIso = nowTs.toDate().toISOString();
         const existing = snap.exists ? this.parseStoredDeferredEntries(snap.data(), nowIso) : [];
         const updated = updater(existing);
         const normalized = this.normalizeDeferredEntries(updated, nowIso);
@@ -1075,6 +1821,8 @@ export class FirestoreScannerRepository implements ScannerRepository {
     const stateRef = this.db.collection(this.cols.scanExecutionLocks).doc(`__cooldown_${safeKey}`);
     await this.withRetry(() =>
       runTx(async (tx) => {
+        const nowDate = this.fence ? this.getFenceNowDate() : this.timestamps.now().toDate();
+        await this.assertFenceInTransaction(tx, nowDate.getTime());
         const snap = await tx.get(stateRef);
         const existingMs =
           snap.exists && typeof snap.data()?.lastCompletedAtMs === 'number'
@@ -1085,7 +1833,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
           lockKey: safeKey,
           lastCompletedAtMs: Math.floor(completedAtMs),
           lastExecutionId: executionId.slice(0, 128),
-          updatedAt: this.timestamps.now(),
+          updatedAt: this.timestamps.fromDate(nowDate),
         });
       })
     );
@@ -1141,6 +1889,77 @@ export class FirestoreScannerRepository implements ScannerRepository {
       autoPublishAllowed: false,
       recordedAt: this.timestamps.now(),
     };
+    if (this.fence || typeof this.db.runTransaction === 'function') {
+      const runTx = this.assertTransactionalClient();
+      const TERMINAL_STATUSES = new Set(['success', 'partial', 'failed', 'cancelled']);
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const existing = await tx.get(ref);
+          if (existing.exists) {
+            const data = existing.data() ?? {};
+            const existingOwner = typeof data.lockOwnerId === 'string' ? data.lockOwnerId : undefined;
+            const existingToken =
+              typeof data.fencingToken === 'number' && Number.isFinite(data.fencingToken)
+                ? Math.floor(data.fencingToken)
+                : undefined;
+            const incomingOwner =
+              typeof payload.lockOwnerId === 'string' ? payload.lockOwnerId : this.fence?.ownerId;
+            const incomingToken =
+              typeof payload.fencingToken === 'number' ? payload.fencingToken : this.fence?.fencingToken;
+
+            // Preserve unique execution-history records: never let another owner/token overwrite an existing execution doc
+            if (existingOwner && incomingOwner && existingOwner !== incomingOwner) {
+              throw new Error(
+                `EXECUTION_CANCELLED: fencing check failed — cannot overwrite summary owned by "${existingOwner}" (attempted by "${incomingOwner}").`
+              );
+            }
+            if (existingOwner && !incomingOwner && this.fence) {
+              throw new Error(
+                `EXECUTION_CANCELLED: fencing check failed — cannot overwrite summary owned by "${existingOwner}".`
+              );
+            }
+            if (existingToken !== undefined && incomingToken !== undefined && existingToken !== incomingToken) {
+              throw new Error(
+                `EXECUTION_CANCELLED: fencing check failed — cannot overwrite summary with fencingToken=${existingToken} using token=${incomingToken}.`
+              );
+            }
+            if (
+              this.fence &&
+              existingOwner &&
+              existingOwner !== this.fence.ownerId
+            ) {
+              throw new Error(
+                `EXECUTION_CANCELLED: fencing check failed — fenced worker "${this.fence.ownerId}" cannot modify summary owned by "${existingOwner}".`
+              );
+            }
+            if (
+              this.fence &&
+              existingToken !== undefined &&
+              existingToken !== this.fence.fencingToken
+            ) {
+              throw new Error(
+                `EXECUTION_CANCELLED: fencing check failed — fenced worker token=${this.fence.fencingToken} cannot modify summary token=${existingToken}.`
+              );
+            }
+            const existingStatus = typeof data.status === 'string' ? data.status : '';
+            if (TERMINAL_STATUSES.has(existingStatus) && payload.status === 'running') {
+              // Never regress a finalized execution summary back to running
+              return;
+            }
+            if (typeof data.startedAt === 'string' && data.startedAt) {
+              payload.startedAt = data.startedAt;
+            }
+          } else if (this.fence) {
+            // A fenced worker creating a new summary record must stamp its own ownerId/token if unset
+            if (!payload.lockOwnerId) payload.lockOwnerId = this.fence.ownerId.slice(0, 160);
+            if (payload.fencingToken === undefined) payload.fencingToken = this.fence.fencingToken;
+          }
+          tx.set(ref, payload);
+        })
+      );
+      return;
+    }
+
     await this.withRetry(() => ref.set(payload));
   }
 
@@ -1189,6 +2008,29 @@ export class FirestoreScannerRepository implements ScannerRepository {
   async saveSourceHealth(snapshot: SourceHealthSnapshot): Promise<void> {
     const docId = this.sanitizeDocId(snapshot.sourceId, 'src');
     const ref = this.db.collection(this.cols.sourceHealth).doc(docId);
+    if (this.fence) {
+      const runTx = this.assertTransactionalClient();
+      await this.withRetry(() =>
+        runTx(async (tx) => {
+          const nowDate = this.getFenceNowDate();
+          await this.assertFenceInTransaction(tx, nowDate.getTime());
+          tx.set(ref, {
+            sourceId: snapshot.sourceId.slice(0, 120),
+            state: snapshot.state,
+            lastCheckedAt: snapshot.lastCheckedAt,
+            lastHealthyAt: snapshot.lastHealthyAt,
+            consecutiveFailures: Math.max(0, Math.floor(snapshot.consecutiveFailures)),
+            consecutiveTransientErrors: Math.max(0, Math.floor(snapshot.consecutiveTransientErrors)),
+            recommendDisableForReview: Boolean(snapshot.recommendDisableForReview),
+            active: Boolean(snapshot.active),
+            lastHttpStatus: snapshot.lastHttpStatus ?? null,
+            lastReason: redactSensitiveText(snapshot.lastReason ?? '', 240),
+            updatedAt: this.timestamps.fromDate(nowDate),
+          });
+        })
+      );
+      return;
+    }
     await this.withRetry(() =>
       ref.set({
         sourceId: snapshot.sourceId.slice(0, 120),

@@ -20,6 +20,7 @@ import { SourcesView } from './components/SourcesView';
 import { JobDetailView } from './components/JobDetailView';
 import { AdminView } from './components/AdminView';
 import { createEmptyProfile } from './data/indianStates';
+import { reconnectFirestore } from './lib/firebase';
 import {
   createAdminJob,
   deleteAdminJob,
@@ -109,6 +110,12 @@ function AuthenticatedWorkspace() {
     window.setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
     }, 3600);
+  }, []);
+
+  const handleRetrySync = useCallback(() => {
+    void reconnectFirestore().finally(() => {
+      setReloadNonce((n) => n + 1);
+    });
   }, []);
 
   useEffect(() => {
@@ -531,7 +538,7 @@ function AuthenticatedWorkspace() {
           />
           <button
             type="button"
-            onClick={() => setReloadNonce((n) => n + 1)}
+            onClick={handleRetrySync}
             className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA] underline hover:opacity-80 whitespace-nowrap"
           >
             Retry sync
@@ -546,7 +553,7 @@ function AuthenticatedWorkspace() {
           resultsMap={resultsMap}
           trackedMap={trackedMap}
           jobsLoadError={jobsLoadError}
-          onRetrySync={() => setReloadNonce((n) => n + 1)}
+          onRetrySync={handleRetrySync}
           onSelectJob={(jobId) => handleOpenJob(jobId, 'dashboard')}
           onToggleSave={handleToggleSave}
           onNavigate={setActiveRoute}
