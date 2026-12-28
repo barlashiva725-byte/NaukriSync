@@ -54,6 +54,7 @@ import {
   type JobChangeEvent,
   type OriginalJobSnapshot,
   type RegisteredUserRecord,
+  type ScanSourceRecord,
 } from '../server/scanner/scannerConfig';
 import { InMemoryScannerRepository, runDiscoveryPipeline } from '../server/scanner/scannerService';
 
@@ -234,6 +235,7 @@ class StrictFakeFirestore implements FirestoreLikeClient {
       startAfterId?: string;
       orderField?: string;
       orderDir?: 'asc' | 'desc';
+      filters?: Array<{ field: string; op: string; value: unknown }>;
     }): FirestoreQueryLike => ({
       select: () => makeQuery(state),
       limit: (n) => makeQuery({ ...state, limitCount: n }),
@@ -245,11 +247,27 @@ class StrictFakeFirestore implements FirestoreLikeClient {
               ? String((cursor as { id: string }).id)
               : undefined,
         }),
-      where: () => makeQuery(state),
+      where: (field, op, value) =>
+        makeQuery({
+          ...state,
+          filters: [...(state.filters ?? []), { field, op, value }],
+        }),
       orderBy: (field, dir = 'asc') => makeQuery({ ...state, orderField: field, orderDir: dir }),
       async get(): Promise<FirestoreQuerySnapshotLike> {
         const col = self.ensureCol(colPath);
         let entries = Array.from(col.entries());
+        for (const f of state.filters ?? []) {
+          entries = entries.filter(([, data]) => {
+            const actual = data[f.field];
+            if (f.op === '==') return actual === f.value;
+            if (f.op === '!=') return actual !== f.value;
+            if (f.op === '<') return String(actual ?? '') < String(f.value ?? '');
+            if (f.op === '<=') return String(actual ?? '') <= String(f.value ?? '');
+            if (f.op === '>') return String(actual ?? '') > String(f.value ?? '');
+            if (f.op === '>=') return String(actual ?? '') >= String(f.value ?? '');
+            return true;
+          });
+        }
         if (state.orderField) {
           const field = state.orderField;
           const mult = state.orderDir === 'desc' ? -1 : 1;
@@ -1944,6 +1962,725 @@ async function run() {
     const rawSerialized = JSON.stringify(rawSnap.data());
     assert.equal(rawSerialized.includes(rawToken), false);
     assert.equal(rawSerialized.includes('anotherRawTokenThatDoesNotMatchHashFormat'), false);
+  });
+
+  // 27. Dry-run followed by genuine live delivery, then duplicate prevention (push-only & in-app+push)
+  await testOffline('27. Dry-run never permanently blocks later live delivery; third run skips already-delivered alerts (push-only & in-app+push)', async () => {
+    const job = makeJob({ id: 'j-dry-to-live', applicationEndDate: '2027-02-28' });
+    const pushOnlyUser: RegisteredUserRecord = {
+      uid: 'u-dtl-push',
+      profile: makeEligibleProfile(),
+      notificationPreferences: { channels: { inApp: false, push: true, dailyDigest: false } },
+    };
+    const bothUser: RegisteredUserRecord = {
+      uid: 'u-dtl-both',
+      profile: makeEligibleProfile(),
+      notificationPreferences: { channels: { inApp: true, push: true, dailyDigest: false } },
+    };
+    const repo = new InMemoryScannerRepository({ jobs: [job], users: [pushOnlyUser, bothUser] });
+    const sent: string[][] = [];
+    const tokenProvider: FcmTokenProvider = {
+      async listUserFcmTokens(uid) {
+        return [{ tokenId: `t-${uid}`, token: `token_${uid}_abcdefghijklmnopqrstuvwxyz1234` }];
+      },
+      async deleteStaleFcmTokens() {
+        return 0;
+      },
+    };
+    const dryFcm = new FcmNotificationDispatcher(tokenProvider, null, {
+      enabled: false,
+      nowFn: () => FIXED_NOW,
+      getJobVerificationStatus: () => 'Verified Official Notification',
+    });
+    const liveFcm = new FcmNotificationDispatcher(
+      tokenProvider,
+      {
+        async sendEachForMulticast(msg) {
+          sent.push([...msg.tokens]);
+          return {
+            successCount: msg.tokens.length,
+            failureCount: 0,
+            responses: msg.tokens.map(() => ({ success: true })),
+          };
+        },
+      },
+      {
+        enabled: true,
+        nowFn: () => new Date(FIXED_NOW.getTime() + 60_000),
+        getJobVerificationStatus: () => 'Verified Official Notification',
+      }
+    );
+
+    // Run 1: dry-run
+    const r1 = await runDiscoveryPipeline([], repo, { now: FIXED_NOW, fcmDispatcher: dryFcm });
+    assert.equal(r1.fcmReport?.mode, 'disabled_dry_run');
+    assert.equal(r1.fcmReport?.actualNetworkSends, 0);
+    assert.equal(sent.length, 0);
+    assert.equal((await repo.listNotificationLedgerEntries('u-dtl-push'))[0].status, 'dry_run');
+    assert.equal((await repo.listNotificationLedgerEntries('u-dtl-both'))[0].status, 'dry_run');
+    assert.equal(Array.from(repo.savedAlerts.values()).filter((a) => a.userId === 'u-dtl-push').length, 0);
+    assert.equal(Array.from(repo.savedAlerts.values()).filter((a) => a.userId === 'u-dtl-both').length, 1);
+
+    // Run 2: live FCM enabled — MUST dispatch both users (never blocked by prior dry_run)
+    const r2 = await runDiscoveryPipeline([], repo, {
+      now: new Date(FIXED_NOW.getTime() + 60_000),
+      fcmDispatcher: liveFcm,
+    });
+    assert.equal(r2.fcmReport?.mode, 'live_sent');
+    assert.equal(sent.length, 2);
+    assert.equal(r2.fcmReport?.deliveredAlertIds.length, 2);
+    assert.equal((await repo.listNotificationLedgerEntries('u-dtl-push'))[0].status, 'delivered');
+    assert.equal((await repo.listNotificationLedgerEntries('u-dtl-both'))[0].status, 'delivered');
+    // Still only 1 in-app doc for bothUser and 0 for pushOnlyUser
+    assert.equal(Array.from(repo.savedAlerts.values()).filter((a) => a.userId === 'u-dtl-push').length, 0);
+    assert.equal(Array.from(repo.savedAlerts.values()).filter((a) => a.userId === 'u-dtl-both').length, 1);
+
+    // Run 3: live FCM again — already delivered must NOT be duplicated
+    const r3 = await runDiscoveryPipeline([], repo, {
+      now: new Date(FIXED_NOW.getTime() + 120_000),
+      fcmDispatcher: liveFcm,
+    });
+    assert.equal(sent.length, 2);
+    assert.equal(r3.fcmReport, undefined);
+    assert.ok((r3.alertStats?.duplicatesPrevented ?? 0) >= 2);
+  });
+
+  // 28. Ambiguous old token + successful new token must NEVER falsely become delivered (in-memory & mock Firestore)
+  await testMockFirestore('28. Ambiguous old token plus successful new token remains partial/unresolved in both InMemory and Firestore repos', async () => {
+    const job = makeJob({ id: 'j-amb-newtok', applicationEndDate: '2027-02-28' });
+    const tok1 = 'token_old_ambig_abcdefghijklmnopqrstuvwxyz12';
+    const tok2 = 'token_new_good_abcdefghijklmnopqrstuvwxyz123';
+    const user: RegisteredUserRecord = {
+      uid: 'u-amb-new',
+      profile: makeEligibleProfile(),
+      notificationPreferences: { channels: { inApp: false, push: true, dailyDigest: false } },
+    };
+
+    const memRepo = new InMemoryScannerRepository({ jobs: [job], users: [user] });
+    const sentBatches: string[][] = [];
+    let includeTok2 = false;
+    const fcm = new FcmNotificationDispatcher(
+      {
+        async listUserFcmTokens() {
+          return includeTok2
+            ? [
+                { tokenId: 't1', token: tok1 },
+                { tokenId: 't2', token: tok2 },
+              ]
+            : [{ tokenId: 't1', token: tok1 }];
+        },
+        async deleteStaleFcmTokens() {
+          return 0;
+        },
+      },
+      {
+        async sendEachForMulticast(msg) {
+          sentBatches.push([...msg.tokens]);
+          if (msg.tokens.includes(tok1)) {
+            throw new Error('Request timed out after 10000ms');
+          }
+          return {
+            successCount: msg.tokens.length,
+            failureCount: 0,
+            responses: msg.tokens.map(() => ({ success: true })),
+          };
+        },
+      },
+      {
+        enabled: true,
+        maxRetries: 1,
+        baseBackoffMs: 0,
+        nowFn: () => FIXED_NOW,
+        getJobVerificationStatus: () => 'Verified Official Notification',
+      }
+    );
+
+    // Run 1: tok1 times out -> ambiguous
+    await runDiscoveryPipeline([], memRepo, { now: FIXED_NOW, fcmDispatcher: fcm });
+    const l1 = (await memRepo.listNotificationLedgerEntries('u-amb-new'))[0];
+    assert.equal(l1.status, 'failed_retryable');
+    assert.deepEqual(l1.ambiguousTokenKeys, [hashTokenKey(tok1)]);
+
+    // Run 2: tok2 added and succeeds -> tok1 held back, status MUST be partial (NOT delivered!)
+    includeTok2 = true;
+    const r2 = await runDiscoveryPipeline([], memRepo, {
+      now: new Date(FIXED_NOW.getTime() + 60_000),
+      fcmDispatcher: fcm,
+    });
+    assert.deepEqual(sentBatches, [[tok1], [tok2]]);
+    assert.equal(r2.fcmReport?.deliveredAlertIds.length, 0);
+    assert.equal(r2.fcmReport?.partialAlertIds?.length, 1);
+    const l2 = (await memRepo.listNotificationLedgerEntries('u-amb-new'))[0];
+    assert.equal(l2.status, 'partial');
+    assert.equal(l2.errorCode, 'ambiguous_delivery_unresolved');
+    assert.deepEqual(l2.ambiguousTokenKeys, [hashTokenKey(tok1)]);
+    assert.deepEqual(l2.deliveredTokenKeys, [hashTokenKey(tok2)]);
+    assert.equal(l2.retentionExpiresAt, undefined);
+
+    // Run 3: neither tok1 (ambiguous) nor tok2 (delivered) is resent
+    await runDiscoveryPipeline([], memRepo, {
+      now: new Date(FIXED_NOW.getTime() + 120_000),
+      fcmDispatcher: fcm,
+    });
+    assert.equal(sentBatches.length, 2);
+
+    // Direct repository guard check on BOTH InMemory and Mock Firestore:
+    // transitioning to 'delivered' while ambiguousTokenKeys is non-empty MUST be rejected
+    const db = new StrictFakeFirestore();
+    const clock = createClock('2026-12-27T06:00:00.000Z');
+    const fsRepo = new FirestoreScannerRepository(db, clock, { maxRetries: 0 });
+    const nowIso = clock.getNow().toISOString();
+
+    for (const repo of [memRepo, fsRepo]) {
+      const aid = 'a-guard-ambig';
+      await repo.recordNotificationLedgerStatus('u-guard', aid, {
+        jobId: job.id,
+        category: 'match',
+        channel: 'push',
+        status: 'failed_retryable',
+        attempts: 1,
+        attemptedAt: nowIso,
+        ambiguousTokenKeys: [hashTokenKey(tok1)],
+      });
+      const rejected = await repo.recordNotificationLedgerStatus('u-guard', aid, {
+        jobId: job.id,
+        category: 'match',
+        channel: 'push',
+        status: 'delivered',
+        attempts: 2,
+        attemptedAt: nowIso,
+        deliveredAt: nowIso,
+        deliveredTokenKeys: [hashTokenKey(tok2)],
+      });
+      assert.equal(rejected.updated, false);
+      assert.equal(rejected.reason, 'unresolved_ambiguous_tokens');
+
+      const stored = (await repo.listNotificationLedgerEntries('u-guard')).find((e) => e.alertId === aid)!;
+      assert.notEqual(stored.status, 'delivered');
+      assert.deepEqual(stored.ambiguousTokenKeys, [hashTokenKey(tok1)]);
+      assert.equal(stored.retentionExpiresAt, undefined);
+
+      // Clean record with NO unresolved ambiguous tokens CAN become delivered
+      const cleanAid = 'a-guard-clean';
+      const cleanRes = await repo.recordNotificationLedgerStatus('u-guard', cleanAid, {
+        jobId: job.id,
+        category: 'match',
+        channel: 'push',
+        status: 'delivered',
+        attempts: 1,
+        attemptedAt: nowIso,
+        deliveredAt: nowIso,
+        deliveredTokenKeys: [hashTokenKey(tok2)],
+      });
+      assert.equal(cleanRes.updated, true);
+    }
+  });
+
+  // 29. Same alert ID belonging to two distinct users in one dispatchAlerts() call
+  await testOffline('29. FcmNotificationDispatcher scopes deduplication by userId:alertId so identical alert IDs across users are processed independently', async () => {
+    const sentTo: string[] = [];
+    const dispatcher = new FcmNotificationDispatcher(
+      {
+        async listUserFcmTokens(uid) {
+          return [{ tokenId: `t-${uid}`, token: `token_${uid}_abcdefghijklmnopqrstuvwxyz1234` }];
+        },
+        async deleteStaleFcmTokens() {
+          return 0;
+        },
+      },
+      {
+        async sendEachForMulticast(msg) {
+          sentTo.push(...msg.tokens);
+          return {
+            successCount: msg.tokens.length,
+            failureCount: 0,
+            responses: msg.tokens.map(() => ({ success: true })),
+          };
+        },
+      },
+      {
+        enabled: true,
+        nowFn: () => FIXED_NOW,
+        getJobVerificationStatus: () => 'Verified Official Notification',
+      }
+    );
+
+    const mk = (userId: string): DailyUserAlert => ({
+      id: 'shared-event-id',
+      userId,
+      jobId: 'j1',
+      category: 'match',
+      priority: 'normal',
+      title: 'Shared',
+      message: 'msg',
+      reasons: [],
+      officialUrl: 'https://ssc.gov.in',
+      date: '2026-12-27',
+      isDemo: false,
+      read: false,
+      createdAt: FIXED_NOW.toISOString(),
+    });
+
+    const report = await dispatcher.dispatchAlerts([mk('u-one'), mk('u-two'), mk('u-one')]);
+    assert.equal(sentTo.length, 2);
+    assert.equal(sentTo.some((t) => t.includes('u-one')), true);
+    assert.equal(sentTo.some((t) => t.includes('u-two')), true);
+    assert.equal(report.deliveredAlertIds.length, 2);
+    assert.equal(report.skippedDuplicates, 1); // duplicate u-one:shared-event-id skipped
+    assert.equal(
+      report.deliveryRecords.some((r) => r.userId === 'u-one' && r.status === 'delivered'),
+      true
+    );
+    assert.equal(
+      report.deliveryRecords.some((r) => r.userId === 'u-two' && r.status === 'delivered'),
+      true
+    );
+    assert.equal(
+      report.deliveryRecords.some((r) => r.userId === 'u-one' && r.status === 'skipped_duplicate'),
+      true
+    );
+  });
+
+  // 30. >500 ledger entries paginated stably without skipped records, strict isolation, and zero duplicate reads
+  await testMockFirestore('30. Firestore ledger pagination reads >500 entries stably in bounded pages with strict isolation and zero duplicate reads in pipeline', async () => {
+    const db = new StrictFakeFirestore();
+    const clock = createClock('2026-12-27T06:00:00.000Z');
+    const fsRepo = new FirestoreScannerRepository(db, clock, {
+      maxRetries: 0,
+      ledgerPageSize: 200,
+      maxLedgerEntriesPerUser: 2_000,
+    });
+    const nowIso = clock.getNow().toISOString();
+
+    await db.collection('users').doc('u-big').set({
+      ...makeEligibleProfile({ fullName: 'Big Ledger' }),
+      notificationPreferences: { channels: { inApp: false, push: true, dailyDigest: false } },
+    });
+    await db.collection('users').doc('u-other').set({
+      fullName: 'Other User',
+      educationLevel: 'Graduate',
+    });
+
+    // Seed 650 ledger entries for u-big and 20 for u-other directly into StrictFakeFirestore
+    const expectedIds = new Set<string>();
+    for (let i = 0; i < 650; i++) {
+      const alertId = `old-alert-${i}`;
+      const ledgerId = buildNotificationLedgerDocId('u-big', 'push', alertId);
+      expectedIds.add(ledgerId);
+      await db.collection('notificationDeliveryLedger').doc(ledgerId).set({
+        ledgerId,
+        userId: 'u-big',
+        alertId,
+        jobId: `j-${i}`,
+        category: 'match',
+        channel: 'push',
+        status: 'delivered',
+        attempts: 1,
+        firstAttemptedAt: nowIso,
+        lastAttemptedAt: nowIso,
+        deliveredAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+    for (let i = 0; i < 20; i++) {
+      const alertId = `other-alert-${i}`;
+      const ledgerId = buildNotificationLedgerDocId('u-other', 'push', alertId);
+      await db.collection('notificationDeliveryLedger').doc(ledgerId).set({
+        ledgerId,
+        userId: 'u-other',
+        alertId,
+        jobId: `jo-${i}`,
+        category: 'match',
+        channel: 'push',
+        status: 'delivered',
+        attempts: 1,
+        firstAttemptedAt: nowIso,
+        lastAttemptedAt: nowIso,
+        deliveredAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    const fetched = await fsRepo.listNotificationLedgerEntries('u-big', 2_000);
+    assert.equal(fetched.length, 650);
+    assert.equal(new Set(fetched.map((e) => e.ledgerId)).size, 650);
+    assert.equal(fetched.every((e) => e.userId === 'u-big' && expectedIds.has(e.ledgerId)), true);
+
+    // Ensure runDiscoveryPipeline reuses u.notificationLedger loaded by listRegisteredUsers() with ZERO duplicate calls
+    let directLedgerCalls = 0;
+    const origListLedger = fsRepo.listNotificationLedgerEntries.bind(fsRepo);
+    fsRepo.listNotificationLedgerEntries = async (uid, maxItems) => {
+      directLedgerCalls++;
+      return origListLedger(uid, maxItems);
+    };
+
+    // Add a delivered record for job 'j-dedup-651' for u-big so pipeline must dedup it across page boundary
+    const targetJob = makeJob({ id: 'j-dedup-651', applicationEndDate: '2027-02-28' });
+    await fsRepo.upsertJob(targetJob, 'hash-651');
+    const dedupAlertId = `match-u-big-${targetJob.id}`;
+    await fsRepo.recordNotificationLedgerStatus('u-big', dedupAlertId, {
+      jobId: targetJob.id,
+      category: 'match',
+      channel: 'push',
+      status: 'delivered',
+      attempts: 1,
+      attemptedAt: nowIso,
+      deliveredAt: nowIso,
+    });
+    directLedgerCalls = 0;
+
+    const sent: string[][] = [];
+    const fcm = new FcmNotificationDispatcher(
+      {
+        async listUserFcmTokens() {
+          return [{ tokenId: 't1', token: 'token_big_abcdefghijklmnopqrstuvwxyz123456' }];
+        },
+        async deleteStaleFcmTokens() {
+          return 0;
+        },
+      },
+      {
+        async sendEachForMulticast(msg) {
+          sent.push([...msg.tokens]);
+          return { successCount: 1, failureCount: 0, responses: [{ success: true }] };
+        },
+      },
+      {
+        enabled: true,
+        nowFn: () => clock.getNow(),
+        getJobVerificationStatus: () => 'Verified Official Notification',
+      }
+    );
+
+    const summary = await runDiscoveryPipeline([], fsRepo, {
+      now: clock.getNow(),
+      fcmDispatcher: fcm,
+    });
+    // Exactly 1 call per user (2 users total from listRegisteredUsers), ZERO duplicate pipeline calls
+    assert.equal(directLedgerCalls, 2);
+    assert.equal(sent.length, 0);
+    assert.ok((summary.alertStats?.duplicatesPrevented ?? 0) >= 1);
+  });
+
+  // 31. Transactional unfenced & fenced cleanupNotificationLedger safety + retry count accuracy
+  await testMockFirestore('31. cleanupNotificationLedger deletes expired resolved records transactionally, preserves unresolved/ambiguous/future, handles concurrent race, and does not double-count on tx retry', async () => {
+    const db = new StrictFakeFirestore();
+    const clock = createClock('2026-12-27T06:00:00.000Z');
+    const fsRepo = new FirestoreScannerRepository(db, clock, { maxRetries: 0 });
+    const baseIso = clock.getNow().toISOString();
+    const futureNow = new Date('2027-06-01T00:00:00.000Z'); // ~156 days later
+
+    // Seed: expired resolved, pending, partial, failed_retryable, ambiguous, missing expiry, future expiry
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'expired-ok', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'delivered',
+      attempts: 1,
+      attemptedAt: baseIso,
+      deliveredAt: baseIso,
+      retentionDays: 30,
+    });
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'keep-pending', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'pending',
+      attempts: 0,
+      attemptedAt: baseIso,
+    });
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'keep-partial', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'partial',
+      attempts: 1,
+      attemptedAt: baseIso,
+      deliveredAt: baseIso,
+      deliveredTokenKeys: [hashTokenKey('token_part_abcdefghijklmnopqrstuvwxyz12')],
+    });
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'keep-retryable', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'failed_retryable',
+      attempts: 1,
+      attemptedAt: baseIso,
+    });
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'keep-ambiguous', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'failed_permanent',
+      attempts: 1,
+      attemptedAt: baseIso,
+      ambiguousTokenKeys: [hashTokenKey('token_amb_abcdefghijklmnopqrstuvwxyz123')],
+    });
+    await fsRepo.recordNotificationLedgerStatus('u-cln', 'keep-future', {
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'delivered',
+      attempts: 1,
+      attemptedAt: baseIso,
+      deliveredAt: baseIso,
+      retentionDays: 365,
+    });
+    const missingExpId = buildNotificationLedgerDocId('u-cln', 'push', 'keep-no-expiry');
+    await db.collection('notificationDeliveryLedger').doc(missingExpId).set({
+      ledgerId: missingExpId,
+      userId: 'u-cln',
+      alertId: 'keep-no-expiry',
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'delivered',
+      attempts: 1,
+      firstAttemptedAt: baseIso,
+      lastAttemptedAt: baseIso,
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    });
+
+    // Also seed a record that looks expired in the initial scan, then flips ambiguous concurrently before tx.get
+    const raceId = buildNotificationLedgerDocId('u-cln', 'push', 'race-expired');
+    await db.collection('notificationDeliveryLedger').doc(raceId).set({
+      ledgerId: raceId,
+      userId: 'u-cln',
+      alertId: 'race-expired',
+      jobId: 'j1',
+      category: 'match',
+      channel: 'push',
+      status: 'delivered',
+      attempts: 1,
+      firstAttemptedAt: baseIso,
+      lastAttemptedAt: baseIso,
+      createdAt: baseIso,
+      updatedAt: baseIso,
+      retentionExpiresAt: '2027-01-10T00:00:00.000Z',
+    });
+
+    const origRunTx = db.runTransaction!.bind(db);
+    let racedOnce = false;
+    let retriedOnce = false;
+    db.runTransaction = async <T>(fn: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T> => {
+      if (!racedOnce) {
+        racedOnce = true;
+        // Simulate concurrent writer adding ambiguity to race-expired before transaction reads it
+        await db.collection('notificationDeliveryLedger').doc(raceId).set(
+          { ambiguousTokenKeys: [hashTokenKey('token_race_abcdefghijklmnopqrstuvwxyz12')], retentionExpiresAt: '' },
+          { merge: true }
+        );
+      }
+      if (!retriedOnce) {
+        retriedOnce = true;
+        // Simulate Firestore aborting & retrying a tx attempt (writes from aborted attempt are discarded)
+        const abortedTx: FirestoreTransactionLike = {
+          get: async (ref) => ref.get(),
+          set: () => abortedTx,
+          create: () => abortedTx,
+          update: () => abortedTx,
+          delete: () => abortedTx,
+        };
+        await fn(abortedTx);
+      }
+      return origRunTx(fn);
+    };
+
+    const res = await fsRepo.cleanupNotificationLedger(futureNow, 100);
+    assert.equal(res.deletedCount, 1); // ONLY expired-ok deleted (no double count!)
+    assert.equal(res.skippedUnresolved, 6); // pending, partial, retryable, ambiguous, no-expiry, race-expired
+    const remaining = new Set(
+      (await fsRepo.listNotificationLedgerEntries('u-cln', 100)).map((r) => r.alertId)
+    );
+    assert.equal(remaining.has('expired-ok'), false);
+    for (const keep of ['keep-pending', 'keep-partial', 'keep-retryable', 'keep-ambiguous', 'keep-future', 'keep-no-expiry', 'race-expired']) {
+      assert.equal(remaining.has(keep), true, `Expected ${keep} to be preserved`);
+    }
+  });
+
+  // 32. Digest ledger persistence failures surfaced honestly & isolated per user
+  await testOffline('32. Digest ledger persistence failures (rejected updated:false and thrown errors) surface in pipeline summary while valid users succeed', async () => {
+    const job = makeJob({ id: 'j-dig-fail', applicationEndDate: '2027-02-28' });
+    const users: RegisteredUserRecord[] = [
+      {
+        uid: 'u-dig-badid',
+        profile: makeEligibleProfile(),
+        notificationPreferences: { channels: { inApp: false, push: false, dailyDigest: true } },
+      },
+      {
+        uid: 'u-dig-throw',
+        profile: makeEligibleProfile(),
+        notificationPreferences: { channels: { inApp: false, push: false, dailyDigest: true } },
+      },
+      {
+        uid: 'u-dig-good',
+        profile: makeEligibleProfile(),
+        notificationPreferences: { channels: { inApp: false, push: false, dailyDigest: true } },
+      },
+    ];
+    const repo = new InMemoryScannerRepository({ jobs: [job], users });
+    const origRecord = repo.recordNotificationLedgerStatus.bind(repo);
+    repo.recordNotificationLedgerStatus = async (userId, alertId, update) => {
+      if (userId === 'u-dig-badid' && update.channel === 'daily_digest') {
+        return { updated: false, reason: 'invalid_id' };
+      }
+      if (userId === 'u-dig-throw' && update.channel === 'daily_digest') {
+        throw new Error('Injected digest write failure');
+      }
+      return origRecord(userId, alertId, update);
+    };
+
+    const summary = await runDiscoveryPipeline([], repo, { now: FIXED_NOW });
+    assert.equal(summary.deliveryLedgerPersistenceFailed, true);
+    assert.ok(summary.deliveryPersistenceFailures >= 2);
+    assert.equal(summary.status, 'partial');
+    assert.equal(summary.dailyDigests?.length, 1);
+    assert.equal(summary.dailyDigests?.[0].userId, 'u-dig-good');
+    assert.equal(summary.deliveryPersistenceFailedAlertIds.some((id) => id.includes('u-dig-badid')), true);
+    assert.equal(summary.deliveryPersistenceFailedAlertIds.some((id) => id.includes('u-dig-throw')), true);
+    assert.ok((await repo.listNotificationLedgerEntries('u-dig-good')).length >= 1);
+  });
+
+  // 33. Constructor callback composed with automatic pipeline callback (both awaited, errors isolated)
+  await testOffline('33. Constructor onDeliveryRecord composes with automatic pipeline callback; both are awaited and constructor errors surface honestly', async () => {
+    const job = makeJob({ id: 'j-compose', applicationEndDate: '2027-02-28' });
+    const user: RegisteredUserRecord = {
+      uid: 'u-compose',
+      profile: makeEligibleProfile(),
+      notificationPreferences: { channels: { inApp: false, push: true, dailyDigest: false } },
+    };
+    const repo = new InMemoryScannerRepository({ jobs: [job], users: [user] });
+    const customEvents: Array<{ alertId: string; executionId?: string }> = [];
+    const customFcm = new FcmNotificationDispatcher(
+      {
+        async listUserFcmTokens() {
+          return [{ tokenId: 't1', token: 'token_comp_abcdefghijklmnopqrstuvwxyz1234' }];
+        },
+        async deleteStaleFcmTokens() {
+          return 0;
+        },
+      },
+      {
+        async sendEachForMulticast(msg) {
+          return {
+            successCount: msg.tokens.length,
+            failureCount: 0,
+            responses: msg.tokens.map(() => ({ success: true })),
+          };
+        },
+      },
+      {
+        enabled: true,
+        nowFn: () => FIXED_NOW,
+        getJobVerificationStatus: () => 'Verified Official Notification',
+        onDeliveryRecord: async (rec) => {
+          await new Promise((r) => setTimeout(r, 5));
+          customEvents.push({ alertId: rec.alertId, executionId: rec.executionId });
+          throw new Error('Custom sink failed');
+        },
+      }
+    );
+
+    const summary = await runDiscoveryPipeline([], repo, { now: FIXED_NOW, fcmDispatcher: customFcm });
+    // Constructor callback WAS awaited and executed with executionId
+    assert.equal(customEvents.length, 1);
+    assert.equal(customEvents[0].executionId, summary.executionId);
+    // Automatic ledger write STILL succeeded
+    assert.equal((await repo.listNotificationLedgerEntries('u-compose'))[0].status, 'delivered');
+    // Constructor callback failure STILL surfaced honestly in summary
+    assert.equal(summary.deliveryLedgerPersistenceFailed, true);
+    assert.equal(summary.deliveryPersistenceFailures, 1);
+    assert.equal(summary.status, 'partial');
+    assert.equal(summary.fcmReport?.deliveredAlertIds.length, 0);
+  });
+
+  // 34. Deadline & corrigendum event identity and deduplication through runDiscoveryPipeline()
+  await testOffline('34. Deadline alerts deduplicate cleanly and distinct corrigendum/extension updates create separate ledger entries through runDiscoveryPipeline()', async () => {
+    const closingSoonJob = makeJob({
+      id: 'j-dl-corr',
+      applicationEndDate: '2027-01-05', // 9 days away -> match + deadline alerts
+    });
+    const user: RegisteredUserRecord = {
+      uid: 'u-dl-corr',
+      profile: makeEligibleProfile(),
+      trackedStages: { 'j-dl-corr': { stage: 'saved', reminderEnabled: true } },
+      notificationPreferences: { channels: { inApp: false, push: true, dailyDigest: false } },
+    };
+    const repo = new InMemoryScannerRepository({ jobs: [closingSoonJob], users: [user] });
+    const fcm = new FcmNotificationDispatcher(
+      {
+        async listUserFcmTokens() {
+          return [{ tokenId: 't1', token: 'token_dl_abcdefghijklmnopqrstuvwxyz123456' }];
+        },
+        async deleteStaleFcmTokens() {
+          return 0;
+        },
+      },
+      {
+        async sendEachForMulticast(msg) {
+          return {
+            successCount: msg.tokens.length,
+            failureCount: 0,
+            responses: msg.tokens.map(() => ({ success: true })),
+          };
+        },
+      },
+      {
+        enabled: true,
+        nowFn: () => FIXED_NOW,
+        getJobVerificationStatus: () => 'Verified Official Notification',
+      }
+    );
+
+    // Run 1: generates match + deadline alerts and persists both in ledger
+    await runDiscoveryPipeline([], repo, { now: FIXED_NOW, fcmDispatcher: fcm });
+    const after1 = await repo.listNotificationLedgerEntries('u-dl-corr');
+    assert.equal(after1.length, 2);
+    assert.equal(after1.some((e) => e.category === 'match'), true);
+    assert.equal(after1.some((e) => e.category === 'deadline'), true);
+
+    // Run 2: repeated pipeline run deduplicates both match and deadline alerts
+    const r2 = await runDiscoveryPipeline([], repo, {
+      now: new Date(FIXED_NOW.getTime() + 60_000),
+      fcmDispatcher: fcm,
+    });
+    assert.equal(r2.fcmReport, undefined);
+    assert.equal((await repo.listNotificationLedgerEntries('u-dl-corr')).length, 2);
+
+    // Run 3: feed a mocked official source page announcing a corrigendum/deadline extension for the same job
+    const corrSource: ScanSourceRecord = {
+      sourceId: 'src-ssc',
+      organizationName: 'Staff Selection Commission',
+      shortCode: 'SSC',
+      officialWebsite: 'https://ssc.gov.in',
+      officialRecruitmentPage: 'https://ssc.gov.in/home',
+      collectionMethod: 'Permitted HTML',
+      active: true,
+    };
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('robots.txt')) {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      const html = `<html><body><a href="https://ssc.gov.in/notice/cgl-2026-corr">Corrigendum SSC Combined Graduate Level 2026 Advt No SSC/CGL/2026 Last Date Extended to 2027-01-20 Vacancies 1800</a></body></html>`;
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    await runDiscoveryPipeline([corrSource], repo, {
+      now: new Date(FIXED_NOW.getTime() + 120_000),
+      fetchFn: mockFetch,
+      fcmDispatcher: fcm,
+      enablePdfExtraction: false,
+      enableGeminiExtraction: false,
+    });
+    const after3 = await repo.listNotificationLedgerEntries('u-dl-corr');
+    assert.equal(after3.length, 3);
+    // Original match & deadline ledger records remain preserved alongside the new delivered corrigendum record
+    assert.equal(after3.some((e) => e.category === 'match' && e.status === 'delivered'), true);
+    assert.equal(after3.some((e) => e.category === 'deadline' && e.status === 'delivered'), true);
+    assert.equal(after3.some((e) => e.category === 'corrigendum' && e.status === 'delivered'), true);
   });
 
   console.log(

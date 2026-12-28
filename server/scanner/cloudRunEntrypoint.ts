@@ -38,6 +38,7 @@ export interface CloudRunServerConfig {
   lockKey?: string;
   lockTtlMs?: number;
   instanceId?: string;
+  requireTransactionalFencing?: boolean;
   shutdownTimeoutMs?: number;
   log?: (entry: StructuredLogEntry) => void;
 }
@@ -74,6 +75,7 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       lockKey: config.lockKey,
       lockTtlMs: config.lockTtlMs,
       instanceId: config.instanceId,
+      requireTransactionalFencing: config.requireTransactionalFencing ?? true,
       log: config.log,
       getSources: async ({ onlyAutomatable }) => {
         const { sources } = await resolvePipelineSources(config.repository, {

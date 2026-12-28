@@ -317,8 +317,17 @@ export interface ScanExecutionSummaryRecord {
   newJobs: number;
   verifiedJobs: number;
   pendingJobs: number;
+  rejectedJobs?: number;
   updatedJobs: number;
   duplicatesSkipped: number;
+  usersProcessed?: number;
+  alertsCreated?: number;
+  ledgerRecordsWritten?: number;
+  digestsRecorded?: number;
+  digestsSkippedDuplicate?: number;
+  fcmDeliveredCount?: number;
+  fcmFailedCount?: number;
+  fcmSkippedDuplicates?: number;
   retriesTotal: number;
   errorCategories: Record<string, number>;
   lastErrorSummary?: string;
@@ -329,6 +338,7 @@ export interface ScanExecutionSummaryRecord {
   healthPersistenceFailed?: boolean;
   summaryPersistenceFailed?: boolean;
   deliveryLedgerPersistenceFailed?: boolean;
+  deliveryPersistenceFailures?: number;
   schedulerActive: false;
   autoPublishAllowed: false;
 }

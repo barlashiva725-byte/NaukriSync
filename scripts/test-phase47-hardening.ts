@@ -701,6 +701,7 @@ Crawl-delay: 5
     const app = createCloudRunApp({
       repository: repo,
       verifyBearerToken: (tok) => tok === secretToken,
+      requireTransactionalFencing: false,
       minIntervalBetweenRunsMs: 60_000,
       maxRunDurationMs: 15_000,
       log: (entry) => logs.push(entry),
@@ -765,6 +766,7 @@ Crawl-delay: 5
     const timeoutApp = createCloudRunApp({
       repository: new InMemoryScannerRepository(),
       verifyBearerToken: () => true,
+      requireTransactionalFencing: false,
       maxRunDurationMs: 120,
       log: () => {},
       fetchFn: async () => new Promise<Response>((resolve) => setTimeout(() => resolve(new Response('late')), 500)),

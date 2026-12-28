@@ -11,15 +11,18 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = initializeApp(firebaseConfig);
 
 // Pass explicit firestoreDatabaseId provisioned by AI Studio.
-// Force HTTP long polling in browser environments (this app uses one-time reads/writes,
-// no onSnapshot listeners) so restrictive proxies, VPNs, extensions, or preview iframes
-// do not stall WebChannel streaming for 10s and trip client-is-offline errors.
-// Use Firestore's default 30s long-polling timeout (avoid shortening to 15s).
+// Use auto-detected long polling so modern browsers use streaming WebChannel by default
+// while automatically falling back to long-polling behind restrictive proxies or iframes.
 const isBrowser = typeof window !== 'undefined';
 export const db = initializeFirestore(
   app,
   {
-    ...(isBrowser ? { experimentalForceLongPolling: true } : {}),
+    ...(isBrowser
+      ? {
+          experimentalAutoDetectLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 15 },
+        }
+      : {}),
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -118,9 +121,21 @@ if (isBrowser) {
   window.addEventListener('online', () => {
     void reconnectFirestore();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      void reconnectFirestore();
+    }
+  });
+}
+
+function isTabHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
 
 export function testConnection(): Promise<boolean> {
+  if ((typeof navigator !== 'undefined' && navigator.onLine === false) || isTabHidden()) {
+    return Promise.resolve(false);
+  }
   if (inFlightConnectionTest) return inFlightConnectionTest;
 
   const attempt = async (): Promise<boolean> => {
@@ -134,7 +149,7 @@ export function testConnection(): Promise<boolean> {
           // Permission denied on nonexistent test/connection doc is expected and confirms server reachability
           return true;
         }
-        if (i < delaysMs.length) {
+        if (i < delaysMs.length && !isTabHidden()) {
           await reconnectFirestore();
           await new Promise((resolve) => setTimeout(resolve, delaysMs[i]));
           continue;

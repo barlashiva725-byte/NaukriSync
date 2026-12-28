@@ -64,18 +64,30 @@ check('Firebase CLI config matches firebase-applet-config.json projectId & datab
   assert.ok(fs.existsSync(path.resolve(process.cwd(), firebaseJson.firestore[0].indexes)));
 });
 
-check('Firestore composite indexes cover jobs, sources, and notifications', () => {
+check('Firestore composite indexes cover jobs, sources, notifications, and notificationDeliveryLedger', () => {
   const groups = new Set(indexesJson.indexes.map((i) => i.collectionGroup));
   assert.ok(groups.has('jobs'));
   assert.ok(groups.has('sources'));
   assert.ok(groups.has('notifications'));
+  const ledgerIdx = indexesJson.indexes.find(
+    (i) =>
+      i.collectionGroup === 'notificationDeliveryLedger' &&
+      i.fields.length === 2 &&
+      i.fields[0].fieldPath === 'userId' &&
+      i.fields[0].order === 'ASCENDING' &&
+      i.fields[1].fieldPath === 'ledgerId' &&
+      i.fields[1].order === 'ASCENDING'
+  );
+  assert.ok(ledgerIdx, 'Missing notificationDeliveryLedger (userId ASC, ledgerId ASC) composite index');
 });
 
-check('Scanner compliance flags remain strictly enabled', () => {
+check('Scanner compliance and production safety flags remain strictly enforced', () => {
   assert.equal(SCANNER_CONFIG.compliance.respectRobotsTxt, true);
   assert.equal(SCANNER_CONFIG.compliance.bypassCaptcha, false);
   assert.equal(SCANNER_CONFIG.compliance.bypassAuth, false);
   assert.equal(SCANNER_CONFIG.compliance.allowAiAutoVerify, false);
+  assert.equal(SCANNER_CONFIG.automation.schedulerActive, false);
+  assert.equal(SCANNER_CONFIG.automation.autoPublishAllowed, false);
   assert.equal(SCANNER_CONFIG.scheduleCron, '0 18 * * *');
   assert.equal(SCANNER_CONFIG.timeZone, 'Asia/Kolkata');
 });

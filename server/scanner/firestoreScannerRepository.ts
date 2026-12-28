@@ -119,6 +119,8 @@ export interface TimestampFactory {
 export interface FirestoreRepositoryOptions {
   userPageSize?: number;
   maxUsersPerRun?: number;
+  ledgerPageSize?: number;
+  maxLedgerEntriesPerUser?: number;
   fallbackToStaticSources?: boolean;
   onlyAutomatableFallback?: boolean;
   maxRetries?: number;
@@ -426,6 +428,8 @@ export class FirestoreScannerRepository implements ScannerRepository {
   private readonly cols = SCANNER_CONFIG.firestoreCollections;
   private readonly userPageSize: number;
   private readonly maxUsersPerRun: number;
+  private readonly ledgerPageSize: number;
+  private readonly maxLedgerEntriesPerUser: number;
   private readonly fallbackToStaticSources: boolean;
   private readonly onlyAutomatableFallback: boolean;
   private readonly maxRetries: number;
@@ -444,6 +448,8 @@ export class FirestoreScannerRepository implements ScannerRepository {
   ) {
     this.userPageSize = Math.min(Math.max(options?.userPageSize ?? 200, 1), 500);
     this.maxUsersPerRun = Math.max(options?.maxUsersPerRun ?? 5_000, 1);
+    this.ledgerPageSize = Math.min(Math.max(options?.ledgerPageSize ?? 200, 1), 500);
+    this.maxLedgerEntriesPerUser = Math.min(Math.max(options?.maxLedgerEntriesPerUser ?? 2_000, 1), 5_000);
     this.fallbackToStaticSources = options?.fallbackToStaticSources ?? false;
     this.onlyAutomatableFallback = options?.onlyAutomatableFallback ?? true;
     this.maxRetries = Math.max(0, Math.min(options?.maxRetries ?? 2, 5));
@@ -486,6 +492,8 @@ export class FirestoreScannerRepository implements ScannerRepository {
     return new FirestoreScannerRepository(this.db, this.timestamps, {
       userPageSize: this.userPageSize,
       maxUsersPerRun: this.maxUsersPerRun,
+      ledgerPageSize: this.ledgerPageSize,
+      maxLedgerEntriesPerUser: this.maxLedgerEntriesPerUser,
       fallbackToStaticSources: this.fallbackToStaticSources,
       onlyAutomatableFallback: this.onlyAutomatableFallback,
       maxRetries: this.maxRetries,
@@ -814,13 +822,17 @@ export class FirestoreScannerRepository implements ScannerRepository {
         }
 
         const notificationPreferences = projectNotificationPreferences(raw);
-        const notificationLedger = await this.listNotificationLedgerEntries(userDoc.id, 500);
+        const notificationLedger = await this.listNotificationLedgerEntries(
+          userDoc.id,
+          this.maxLedgerEntriesPerUser
+        );
         results.push({
           uid: userDoc.id,
           profile: projectEligibilityProfile(raw),
           trackedStages,
           existingAlertIds: new Set(notifSnap.docs.map((d) => d.id)),
-          ...(notificationLedger.length > 0 ? { notificationLedger } : {}),
+          // Always attach loaded ledger array (even when empty) so runDiscoveryPipeline reuses it without duplicate reads
+          notificationLedger,
           ...(notificationPreferences ? { notificationPreferences } : {}),
         });
       }
@@ -1128,6 +1140,9 @@ export class FirestoreScannerRepository implements ScannerRepository {
         update.ambiguousTokenKeys
       );
       const hasAmbiguous = Boolean(ambiguousTokenKeys && ambiguousTokenKeys.length > 0);
+      if (update.status === 'delivered' && hasAmbiguous) {
+        return { ok: false, reason: 'unresolved_ambiguous_tokens' };
+      }
       const isResolved =
         !UNRESOLVED_LEDGER_STATUSES.has(update.status) && !hasAmbiguous;
 
@@ -1203,33 +1218,61 @@ export class FirestoreScannerRepository implements ScannerRepository {
     );
   }
 
+  /**
+   * Lists a user's persistent ledger entries with deterministic, bounded cursor pagination.
+   *
+   * Composite Firestore index required in production (do NOT rely on unordered limit queries):
+   *   Collection: `notificationDeliveryLedger`
+   *   Fields: `userId` (ASC), `ledgerId` (ASC)
+   */
   async listNotificationLedgerEntries(
     userId: string,
-    maxItems = 500
+    maxItems = this.maxLedgerEntriesPerUser
   ): Promise<NotificationLedgerRecord[]> {
     if (!isSafePathId(userId)) return [];
-    const safeLimit = Math.min(Math.max(Math.floor(maxItems), 1), 500);
-    const snap = await this.withRetry(() =>
-      this.db
+    const safeMax = Math.min(Math.max(Math.floor(maxItems), 1), 5_000);
+    const out: NotificationLedgerRecord[] = [];
+    let cursor: FirestoreDocSnapshotLike | undefined;
+
+    while (out.length < safeMax) {
+      const remaining = safeMax - out.length;
+      const take = Math.min(this.ledgerPageSize, remaining);
+      let query = this.db
         .collection(this.cols.notificationDeliveryLedger)
         .where('userId', '==', userId)
-        .limit(safeLimit)
-        .get()
-    );
-    const out: NotificationLedgerRecord[] = [];
-    for (const doc of snap.docs) {
-      const d = doc.data();
-      if (!d || d.userId !== userId || typeof d.alertId !== 'string' || typeof d.channel !== 'string') {
-        continue;
+        .orderBy('ledgerId', 'asc')
+        .limit(take);
+      if (cursor) {
+        query = query.startAfter(cursor);
       }
-      out.push({
-        ...(d as unknown as NotificationLedgerRecord),
-        ledgerId: doc.id,
-      });
+
+      const snap = await this.withRetry(() => query.get());
+      if (snap.docs.length === 0) break;
+
+      for (const doc of snap.docs) {
+        const d = doc.data();
+        if (!d || d.userId !== userId || typeof d.alertId !== 'string' || typeof d.channel !== 'string') {
+          continue;
+        }
+        out.push({
+          ...(d as unknown as NotificationLedgerRecord),
+          ledgerId: doc.id,
+        });
+      }
+
+      if (snap.docs.length < take) break;
+      cursor = snap.docs[snap.docs.length - 1];
     }
+
     return out;
   }
 
+  /**
+   * Deletes expired resolved ledger entries inside atomic Firestore transactions
+   * (in BOTH fenced and unfenced modes), re-reading and re-evaluating eligibility
+   * inside each transaction before deleting. Unresolved, partial, failed_retryable,
+   * ambiguous, missing-expiry, and future-expiry records are never deleted.
+   */
   async cleanupNotificationLedger(
     now: Date = new Date(),
     maxDeletes = 100
@@ -1241,7 +1284,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
     );
     let deletedCount = 0;
     let skippedUnresolved = 0;
-    const runTx = this.fence ? this.assertTransactionalClient() : null;
+    const runTx = this.assertTransactionalClient();
 
     for (const doc of snap.docs) {
       const d = doc.data() ?? {};
@@ -1254,30 +1297,27 @@ export class FirestoreScannerRepository implements ScannerRepository {
       }
       if (expiresAt >= nowIso) continue;
       const ref = this.db.collection(this.cols.notificationDeliveryLedger).doc(doc.id);
-      if (runTx) {
-        const outcome = await this.withRetry(() =>
-          runTx(async (tx): Promise<'deleted' | 'skipped' | 'missing'> => {
+      const outcome = await this.withRetry(() =>
+        runTx(async (tx): Promise<'deleted' | 'skipped' | 'missing'> => {
+          if (this.fence) {
             const nowDate = this.getFenceNowDate();
             await this.assertFenceInTransaction(tx, nowDate.getTime());
-            const fresh = await tx.get(ref);
-            if (!fresh.exists) return 'missing';
-            const fd = fresh.data() ?? {};
-            const fs = typeof fd.status === 'string' ? (fd.status as NotificationDeliveryStatus) : 'pending';
-            const fAmb = Array.isArray(fd.ambiguousTokenKeys) ? fd.ambiguousTokenKeys : [];
-            const fExp = typeof fd.retentionExpiresAt === 'string' ? fd.retentionExpiresAt : '';
-            if (UNRESOLVED_LEDGER_STATUSES.has(fs) || fAmb.length > 0 || !fExp || fExp >= nowIso) {
-              return 'skipped';
-            }
-            tx.delete(ref);
-            return 'deleted';
-          })
-        );
-        if (outcome === 'deleted') deletedCount++;
-        else if (outcome === 'skipped') skippedUnresolved++;
-      } else {
-        await this.withRetry(() => ref.delete());
-        deletedCount++;
-      }
+          }
+          const fresh = await tx.get(ref);
+          if (!fresh.exists) return 'missing';
+          const fd = fresh.data() ?? {};
+          const fs = typeof fd.status === 'string' ? (fd.status as NotificationDeliveryStatus) : 'pending';
+          const fAmb = Array.isArray(fd.ambiguousTokenKeys) ? fd.ambiguousTokenKeys : [];
+          const fExp = typeof fd.retentionExpiresAt === 'string' ? fd.retentionExpiresAt : '';
+          if (UNRESOLVED_LEDGER_STATUSES.has(fs) || fAmb.length > 0 || !fExp || fExp >= nowIso) {
+            return 'skipped';
+          }
+          tx.delete(ref);
+          return 'deleted';
+        })
+      );
+      if (outcome === 'deleted') deletedCount++;
+      else if (outcome === 'skipped') skippedUnresolved++;
     }
     return { deletedCount, skippedUnresolved };
   }

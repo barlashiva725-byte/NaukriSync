@@ -53,18 +53,45 @@ match /fcmTokens/{tokenId} {
 }
 ```
 
-## 3. Proposed Addition: Deduplication Hash Index (`/jobHashes/{contentHash}`)
+## 3. Proposed Addition: Server-Only Scanner Collections (Explicit Default-Deny)
 
 Place at top level alongside `/scanRuns`:
 
 ```rules
-// --- Collection: Scanner Deduplication Hashes (Server Admin SDK only) ---
+// --- Server-managed scanner collections (Admin SDK only; client access denied) ---
 match /jobHashes/{contentHash} {
+  allow read, write: if false;
+}
+match /scanAmendments/{amendmentId} {
+  allow read, write: if false;
+}
+match /scanOriginalSnapshots/{jobId} {
+  allow read, write: if false;
+}
+match /scanDeferredUrls/{sourceId} {
+  allow read, write: if false;
+}
+match /scanExecutionLocks/{lockId} {
+  allow read, write: if false;
+}
+match /scanExecutions/{executionId} {
+  allow read, write: if false;
+}
+match /sourceHealth/{sourceId} {
+  allow read, write: if false;
+}
+match /notificationDeliveryLedger/{ledgerId} {
   allow read, write: if false;
 }
 ```
 
-## 4. Schema Check Before Applying
-- Update `firebase-blueprint.json` with `notifications`, `fcmTokens`, and `jobHashes`.
+## 4. Additional Review Item: `notificationPreferences` on `/users/{userId}`
+- The current `isValidUserProfile()` helper in `/firestore.rules` uses `keys.hasOnly([...])` and does **not** include `notificationPreferences`.
+- Before adding client-side notification preference editing, add a validated `notificationPreferences` map check to `isValidUserProfile()` and sync `firebase-blueprint.json`.
+- Also consider tightening `officialUrl` / `officialPdfUrl` / `applicationUrl` in `isValidJobRecord()` to `^https://.+` once all legacy official links are confirmed HTTPS.
+
+## 5. Schema & Index Check Before Applying
+- Update `firebase-blueprint.json` with `notifications`, `fcmTokens`, `notificationDeliveryLedger`, `jobHashes`, and the Phase 4.14 scanner collections.
+- Deploy composite indexes via `firebase deploy --only firestore:indexes` (includes `notificationDeliveryLedger`: `userId` ASC, `ledgerId` ASC).
 - Run `npx eslint firestore.rules` and test with the Firebase Local Emulator Suite before deploying.
 - Existing rules for `/users/{userId}`, `/trackedJobs`, `/notificationStates`, `/admins`, `/jobs`, `/sources`, and `/scanRuns` remain untouched.

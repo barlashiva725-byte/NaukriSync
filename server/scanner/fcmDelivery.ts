@@ -134,6 +134,10 @@ export interface FcmDispatchRuntimeOptions {
   onDeliveryRecord?: (record: NotificationDeliveryAttemptRecord) => Promise<void> | void;
   /** Optional execution correlation ID stamped onto emitted delivery records. */
   executionId?: string;
+  /** Optional cancellation signal checked before each user, alert, and FCM batch chunk. */
+  signal?: AbortSignal;
+  /** Optional distributed lock ownership check invoked before each user, alert, and FCM batch chunk. */
+  assertOwnership?: () => Promise<void> | void;
 }
 
 const FCM_MULTICAST_LIMIT = 500;
@@ -342,11 +346,28 @@ export class FcmNotificationDispatcher {
     this.nowFn = options?.nowFn ?? (() => new Date());
   }
 
+  /** Read-only indicator showing whether live FCM network transmission is enabled (false in dry-run). */
+  get isLiveEnabled(): boolean {
+    return this.enabled;
+  }
+
   private isFencingError(err: unknown): boolean {
+    if (!(err instanceof Error)) return false;
     return (
-      err instanceof Error &&
-      err.message.includes('EXECUTION_CANCELLED: fencing check failed')
+      err.message.includes('EXECUTION_CANCELLED:') ||
+      err.message.includes('EXECUTION_TIMEOUT:')
     );
+  }
+
+  private async assertDispatchActive(runtimeOptions?: FcmDispatchRuntimeOptions): Promise<void> {
+    if (runtimeOptions?.signal?.aborted) {
+      throw runtimeOptions.signal.reason instanceof Error
+        ? runtimeOptions.signal.reason
+        : new Error('EXECUTION_CANCELLED: FCM dispatch aborted by signal');
+    }
+    if (runtimeOptions?.assertOwnership) {
+      await runtimeOptions.assertOwnership();
+    }
   }
 
   private async emitDeliveryRecord(
@@ -533,7 +554,9 @@ export class FcmNotificationDispatcher {
 
     if (alerts.length === 0) return report;
 
-    const seenAlertIds = new Set<string>(this.options?.alreadyDispatchedAlertIds ?? []);
+    const externalAlreadyDispatched = new Set<string>(this.options?.alreadyDispatchedAlertIds ?? []);
+    const seenUserAlertKeys = new Set<string>();
+    const alertDedupKey = (uid: string, aid: string) => `${uid}:${aid}`;
     const getJobStatus = this.options?.getJobVerificationStatus;
     const byUser = new Map<string, DailyUserAlert[]>();
     const tsNow = () => this.nowFn().toISOString();
@@ -571,7 +594,13 @@ export class FcmNotificationDispatcher {
         continue;
       }
 
-      if (seenAlertIds.has(alert.id) || alert.deliveryStatus === 'delivered') {
+      const dedupKey = alertDedupKey(alert.userId, alert.id);
+      if (
+        seenUserAlertKeys.has(dedupKey) ||
+        externalAlreadyDispatched.has(dedupKey) ||
+        externalAlreadyDispatched.has(alert.id) ||
+        alert.deliveryStatus === 'delivered'
+      ) {
         report.skippedDuplicates++;
         const nowIso = tsNow();
         await this.emitDeliveryRecord(
@@ -618,7 +647,7 @@ export class FcmNotificationDispatcher {
         }
       }
 
-      seenAlertIds.add(alert.id);
+      seenUserAlertKeys.add(dedupKey);
       const list = byUser.get(alert.userId) ?? [];
       if (list.length < this.maxPerUserPerRun) {
         list.push(alert);
@@ -646,6 +675,7 @@ export class FcmNotificationDispatcher {
     }
 
     for (const [userId, userAlerts] of byUser.entries()) {
+      await this.assertDispatchActive(runtimeOptions);
       const userRef = hashUserRef(userId);
       try {
         // Honor user notification opt-out & category preferences if provider is supplied
@@ -814,6 +844,7 @@ export class FcmNotificationDispatcher {
 
           // Chunk pending (not-yet-confirmed) tokens in groups of 500 (FCM multicast limit)
           for (let i = 0; i < pendingTokenRows.length; i += FCM_MULTICAST_LIMIT) {
+            await this.assertDispatchActive(runtimeOptions);
             const chunk = pendingTokenRows.slice(i, i + FCM_MULTICAST_LIMIT);
             const payload = formatFcmPayload(
               alert,
@@ -901,7 +932,12 @@ export class FcmNotificationDispatcher {
             } else {
               report.failedAlertIds.push(alert.id);
             }
-          } else if (alertDelivered > 0 && alertFailed === 0 && alertAmbiguous === 0) {
+          } else if (
+            alertDelivered > 0 &&
+            alertFailed === 0 &&
+            alertAmbiguous === 0 &&
+            ambiguousKeysThisAlert.size === 0
+          ) {
             const persisted = await this.emitDeliveryRecord(
               report,
               {
@@ -931,6 +967,9 @@ export class FcmNotificationDispatcher {
             // Never mark an alert fully delivered while any token outcome failed or remained ambiguous
             report.partialAlertIds?.push(alert.id);
             report.failedAlertIds.push(alert.id);
+            const hasUnresolvedAmbiguity = ambiguousKeysThisAlert.size > 0;
+            const resolvedErrClass = firstErrorClass ?? (hasUnresolvedAmbiguity ? 'retryable' : undefined);
+            const resolvedErrCode = firstErrorCode ?? (hasUnresolvedAmbiguity ? 'ambiguous_delivery_unresolved' : undefined);
             await this.emitDeliveryRecord(
               report,
               {
@@ -947,8 +986,8 @@ export class FcmNotificationDispatcher {
                 deliveredAt: lastAttemptedAt,
                 ...(deliveredKeyList ? { deliveredTokenKeys: deliveredKeyList } : {}),
                 ...(ambiguousKeyList ? { ambiguousTokenKeys: ambiguousKeyList } : {}),
-                ...(firstErrorClass ? { errorClass: firstErrorClass } : {}),
-                ...(firstErrorCode ? { errorCode: firstErrorCode } : {}),
+                ...(resolvedErrClass ? { errorClass: resolvedErrClass } : {}),
+                ...(resolvedErrCode ? { errorCode: resolvedErrCode } : {}),
                 updatedAt: lastAttemptedAt,
               },
               runtimeOptions

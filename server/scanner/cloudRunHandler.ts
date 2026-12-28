@@ -56,6 +56,8 @@ export interface DiscoveryHandlerConfig {
   lockTtlMs?: number;
   /** Optional instance identifier included in lock ownerId for debugging multi-instance contention. */
   instanceId?: string;
+  /** When true, fails closed with HTTP 503 if repository lacks `withExecutionFence`. */
+  requireTransactionalFencing?: boolean;
   /** Optional structured log sink (defaults to JSON stdout). Never receives PII, tokens, or secrets. */
   log?: (entry: StructuredLogEntry) => void;
   onAlertsPersisted?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
@@ -336,6 +338,28 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
       return;
     }
 
+    if (typeof config.repository.withExecutionFence !== 'function') {
+      if (config.requireTransactionalFencing) {
+        logger({
+          severity: 'ERROR',
+          event: 'discovery_tx_fencing_unconfigured',
+          timestamp: new Date().toISOString(),
+          lockKey,
+        });
+        res.status(503).json({
+          ok: false,
+          error: 'Repository transactional fencing (withExecutionFence) is required.',
+        });
+        return;
+      }
+      logger({
+        severity: 'WARNING',
+        event: 'discovery_tx_fencing_unavailable',
+        timestamp: new Date().toISOString(),
+        lockKey,
+      });
+    }
+
     if (runInProgress) {
       res.status(409).json({ ok: false, error: 'A discovery run is already in progress.' });
       return;
@@ -577,7 +601,7 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         },
         signal: abortController.signal,
         onAlertsSaved: async (alerts, runSummary) => {
-          if (!lockLost && !runSummary.cancelled && config.onAlertsPersisted) {
+          if (!lockLost && !abortController.signal.aborted && !runSummary.cancelled && config.onAlertsPersisted) {
             await config.onAlertsPersisted(alerts, runSummary);
           }
         },
@@ -674,7 +698,8 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
           summary.sourcesFailed > 0 ||
           summary.cancelled ||
           summary.healthPersistenceFailed ||
-          summary.summaryPersistenceFailed
+          summary.summaryPersistenceFailed ||
+          summary.deliveryLedgerPersistenceFailed
             ? 'WARNING'
             : 'INFO',
         event: summary.cancelled ? 'discovery_run_cancelled' : 'discovery_run_completed',
@@ -690,6 +715,12 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         deferredQueueTruncatedCount: summary.deferredQueueTruncatedCount,
         healthPersistenceFailed: summary.healthPersistenceFailed,
         summaryPersistenceFailed: summary.summaryPersistenceFailed,
+        deliveryLedgerPersistenceFailed: summary.deliveryLedgerPersistenceFailed,
+        deliveryPersistenceFailures: summary.deliveryPersistenceFailures,
+        ledgerRecordsWritten: summary.ledgerRecordsWritten,
+        digestsRecorded: summary.digestsRecorded,
+        digestsSkippedDuplicate: summary.digestsSkippedDuplicate,
+        usersProcessed: summary.usersProcessed,
         fencingToken,
         lockLost,
         fetchesSucceeded: summary.fetchesSucceeded,
@@ -699,9 +730,17 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         newJobs: summary.newJobs,
         verifiedJobs: summary.verifiedJobs,
         pendingJobs: summary.pendingJobs,
+        rejectedJobs: summary.rejectedJobs,
         updatedJobs: summary.updatedJobs,
         duplicatesSkipped: summary.duplicatesSkipped,
         alertsCreated: summary.alertsCreated,
+        ...(summary.fcmReport
+          ? {
+              fcmDeliveredCount: summary.fcmReport.deliveredCount,
+              fcmFailedCount: summary.fcmReport.failedCount,
+              fcmSkippedDuplicates: summary.fcmReport.skippedDuplicates,
+            }
+          : {}),
         errorClassifications: summary.errorClassifications,
         schedulerActive: false,
         autoPublishAllowed: false,
@@ -724,6 +763,12 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         deferredQueueTruncatedCount: summary.deferredQueueTruncatedCount,
         healthPersistenceFailed: summary.healthPersistenceFailed,
         summaryPersistenceFailed: summary.summaryPersistenceFailed,
+        deliveryLedgerPersistenceFailed: summary.deliveryLedgerPersistenceFailed,
+        deliveryPersistenceFailures: summary.deliveryPersistenceFailures,
+        ledgerRecordsWritten: summary.ledgerRecordsWritten,
+        digestsRecorded: summary.digestsRecorded,
+        digestsSkippedDuplicate: summary.digestsSkippedDuplicate,
+        usersProcessed: summary.usersProcessed,
         fencingToken,
         lockLost,
         lockReleaseDeferred,
@@ -739,11 +784,19 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
         newJobs: summary.newJobs,
         verifiedJobs: summary.verifiedJobs,
         pendingJobs: summary.pendingJobs,
+        rejectedJobs: summary.rejectedJobs,
         updatedJobs: summary.updatedJobs,
         duplicatesSkipped: summary.duplicatesSkipped,
         expiredCount: summary.expiredCount,
         blockedSources: summary.blockedSources,
         alertsCreated: summary.alertsCreated,
+        ...(summary.fcmReport
+          ? {
+              fcmDeliveredCount: summary.fcmReport.deliveredCount,
+              fcmFailedCount: summary.fcmReport.failedCount,
+              fcmSkippedDuplicates: summary.fcmReport.skippedDuplicates,
+            }
+          : {}),
         pdfStats: summary.pdfStats,
         schedulerActive: false,
         autoPublishAllowed: false,

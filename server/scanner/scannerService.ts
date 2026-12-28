@@ -982,6 +982,9 @@ export class InMemoryScannerRepository implements ScannerRepository {
       'failed_retryable',
     ]);
     const hasAmbiguous = Boolean(ambiguousTokenKeys && ambiguousTokenKeys.length > 0);
+    if (update.status === 'delivered' && hasAmbiguous) {
+      return { updated: false, ledgerId, reason: 'unresolved_ambiguous_tokens' };
+    }
     const isResolved = !unresolvedStatuses.has(update.status) && !hasAmbiguous;
     const retentionDays = Math.min(Math.max(Math.floor(update.retentionDays ?? 90), 7), 365);
     const nowIso = new Date().toISOString();
@@ -1026,11 +1029,12 @@ export class InMemoryScannerRepository implements ScannerRepository {
 
   async listNotificationLedgerEntries(
     userId: string,
-    maxItems = 500
+    maxItems = 2_000
   ): Promise<NotificationLedgerRecord[]> {
-    const safeLimit = Math.min(Math.max(Math.floor(maxItems), 1), 500);
+    const safeLimit = Math.min(Math.max(Math.floor(maxItems), 1), 5_000);
     return Array.from(this.notificationLedger.values())
       .filter((r) => r.userId === userId)
+      .sort((a, b) => a.ledgerId.localeCompare(b.ledgerId))
       .slice(0, safeLimit)
       .map((r) => ({ ...r }));
   }
@@ -1250,6 +1254,7 @@ export interface PipelineSummary {
   ledgerRecordsWritten: number;
   digestsRecorded: number;
   digestsSkippedDuplicate: number;
+  usersProcessed: number;
   skippedSourceReasons: SkippedSourceReason[];
   fetchesSucceeded: number;
   fetchesFailed: number;
@@ -1470,6 +1475,7 @@ export async function runDiscoveryPipeline(
   let ledgerRecordsWritten = 0;
   let digestsRecorded = 0;
   let digestsSkippedDuplicate = 0;
+  let usersProcessed = 0;
   let cancelled = false;
   let lastErrorSummary = '';
 
@@ -3251,21 +3257,30 @@ export async function runDiscoveryPipeline(
 
       if (repository.listRegisteredUsers) {
         const users = await repository.listRegisteredUsers();
+        usersProcessed = users.length;
         const currentJobs = Array.from(jobsById.values());
         const currentSnapshots = Array.from(originalSnapshotMap.values());
 
-        // Load persistent notification ledger per user (independent of `/users/{uid}/notifications`)
+        const isLivePushEnabled = Boolean(options.fcmDispatcher?.isLiveEnabled);
+
+        // Load persistent notification ledger per user (independent of `/users/{uid}/notifications`).
+        // Reuse already-fetched `u.notificationLedger` from `listRegisteredUsers()` to avoid duplicate reads.
         const ledgerByUserChannelAlert = new Map<string, NotificationLedgerRecord>();
         const unresolvedPushAlertIdsByUser = new Map<string, Set<string>>();
         for (const u of users) {
-          const entries = repository.listNotificationLedgerEntries
-            ? await repository.listNotificationLedgerEntries(u.uid, 500)
-            : u.notificationLedger ?? [];
+          const entries =
+            u.notificationLedger !== undefined
+              ? u.notificationLedger
+              : repository.listNotificationLedgerEntries
+              ? await repository.listNotificationLedgerEntries(u.uid, 2_000)
+              : [];
           for (const entry of entries) {
             ledgerByUserChannelAlert.set(`${u.uid}:${entry.channel}:${entry.alertId}`, entry);
             if (
               entry.channel === 'push' &&
-              (entry.status === 'partial' || entry.status === 'failed_retryable')
+              (entry.status === 'partial' ||
+                entry.status === 'failed_retryable' ||
+                (entry.status === 'dry_run' && isLivePushEnabled))
             ) {
               const set = unresolvedPushAlertIdsByUser.get(u.uid) ?? new Set<string>();
               set.add(entry.alertId);
@@ -3276,9 +3291,9 @@ export async function runDiscoveryPipeline(
 
         const ledgerKey = (userId: string, channel: NotificationDeliveryChannel, alertId: string) =>
           `${userId}:${channel}:${alertId}`;
+        // Simulation (`dry_run`) is NEVER treated as permanently finalized for live delivery.
         const finalizedPushStatuses = new Set<NotificationDeliveryStatus>([
           'delivered',
-          'dry_run',
           'failed_permanent',
         ]);
         const finalizedDigestStatuses = new Set<NotificationDeliveryStatus>([
@@ -3287,8 +3302,9 @@ export async function runDiscoveryPipeline(
           'skipped_preferences',
         ]);
 
-        // Unblock unresolved push retries even if the in-app doc was already created on an earlier scan;
-        // `saveWithCreated` still skips creating duplicate in-app documents and preserves `read` state.
+        // Unblock unresolved push retries (and prior dry-runs when live FCM is enabled) even if
+        // the in-app doc was already created on an earlier scan; `saveWithCreated` still skips
+        // creating duplicate in-app documents and preserves `read` state.
         const usersForAlerts: RegisteredUserRecord[] = users.map((u) => {
           const unresolved = unresolvedPushAlertIdsByUser.get(u.uid);
           if (!unresolved || unresolved.size === 0 || !u.existingAlertIds) return u;
@@ -3342,6 +3358,15 @@ export async function runDiscoveryPipeline(
           originalSnapshots: currentSnapshots,
         });
 
+        const recordLedgerFailure = (failedId: string, reason: string) => {
+          deliveryLedgerPersistenceFailed = true;
+          deliveryPersistenceFailures++;
+          if (!deliveryPersistenceFailedAlertIds.includes(failedId)) {
+            deliveryPersistenceFailedAlertIds.push(failedId);
+          }
+          bumpError(classifyScannerError(reason));
+        };
+
         const freshDigests: DailyDigestSummary[] = [];
         for (const digest of builtDigests) {
           const existingDigest = ledgerByUserChannelAlert.get(
@@ -3351,6 +3376,7 @@ export async function runDiscoveryPipeline(
             digestsSkippedDuplicate++;
             continue;
           }
+          let digestPersistFailed = false;
           if (!dryRun && repository.recordNotificationLedgerStatus) {
             try {
               const nowIso = now.toISOString();
@@ -3373,6 +3399,9 @@ export async function runDiscoveryPipeline(
                 digestsRecorded++;
               } else if (res.reason === 'already_delivered') {
                 digestsSkippedDuplicate++;
+              } else {
+                digestPersistFailed = true;
+                recordLedgerFailure(digest.digestId, `LEDGER_PERSIST_REJECTED: ${res.reason ?? 'unknown'}`);
               }
               for (const item of digest.items) {
                 const itemRes = await repository.recordNotificationLedgerStatus(
@@ -3389,7 +3418,14 @@ export async function runDiscoveryPipeline(
                     deliveryGuarantee: 'dry_run',
                   }
                 );
-                if (itemRes.updated) ledgerRecordsWritten++;
+                if (itemRes.updated) {
+                  ledgerRecordsWritten++;
+                } else if (itemRes.reason === 'already_delivered') {
+                  digestsSkippedDuplicate++;
+                } else {
+                  digestPersistFailed = true;
+                  recordLedgerFailure(item.alertId, `LEDGER_PERSIST_REJECTED: ${itemRes.reason ?? 'unknown'}`);
+                }
               }
             } catch (err) {
               if (
@@ -3398,19 +3434,21 @@ export async function runDiscoveryPipeline(
               ) {
                 throw err;
               }
-              deliveryLedgerPersistenceFailed = true;
-              deliveryPersistenceFailures++;
-              if (!deliveryPersistenceFailedAlertIds.includes(digest.digestId)) {
-                deliveryPersistenceFailedAlertIds.push(digest.digestId);
-              }
-              bumpError(classifyScannerError(err instanceof Error ? err.message : 'ledger persist failed'));
+              digestPersistFailed = true;
+              recordLedgerFailure(
+                digest.digestId,
+                err instanceof Error ? err.message : 'ledger persist failed'
+              );
             }
           }
-          freshDigests.push(digest);
+          if (!digestPersistFailed) {
+            freshDigests.push(digest);
+          }
         }
         dailyDigests = freshDigests;
 
-        // Push deduplication + resume state hydrated from persistent ledger (independent of inApp)
+        // Push deduplication + resume state hydrated from persistent ledger (independent of inApp).
+        // Simulation (`dry_run`) records are only skipped when the current run is also non-live.
         const pushCandidates = generated.alerts.filter(
           (a) => !a.channels || a.channels.includes('push')
         );
@@ -3419,6 +3457,10 @@ export async function runDiscoveryPipeline(
         for (const a of pushCandidates) {
           const existingPush = ledgerByUserChannelAlert.get(ledgerKey(a.userId, 'push', a.id));
           if (existingPush && finalizedPushStatuses.has(existingPush.status)) {
+            alertStats.duplicatesPrevented++;
+            continue;
+          }
+          if (existingPush && existingPush.status === 'dry_run' && !isLivePushEnabled) {
             alertStats.duplicatesPrevented++;
             continue;
           }
@@ -3439,71 +3481,97 @@ export async function runDiscoveryPipeline(
           pushAlertLookup.set(`${hydrated.userId}:${hydrated.id}`, hydrated);
         }
 
-        if (options.fcmDispatcher && pushAlerts.length > 0 && !options.signal?.aborted) {
-          // Automatically wire onDeliveryRecord into the persistent ledger + in-app alert status
-          const autoPersistDeliveryRecord = async (
-            record: import('./scannerConfig').NotificationDeliveryAttemptRecord
-          ) => {
-            if (dryRun) return;
-            const alertMeta = pushAlertLookup.get(`${record.userId}:${record.alertId}`);
-            const resolvedJobId = record.jobId ?? alertMeta?.jobId ?? 'unknown';
-            const resolvedCategory = record.category ?? alertMeta?.category ?? 'match';
+        if (options.fcmDispatcher && pushAlerts.length > 0 && !cancelled) {
+          let readyToDispatch = true;
+          try {
+            await assertActiveExecution();
+          } catch (guardErr) {
+            readyToDispatch = false;
+            cancelled = true;
+            lastErrorSummary = redactSensitiveText(
+              guardErr instanceof Error ? guardErr.message : 'Execution cancelled before FCM dispatch.',
+              240
+            );
+          }
 
-            if (repository.recordNotificationLedgerStatus) {
-              const ledgerRes = await repository.recordNotificationLedgerStatus(
-                record.userId,
-                record.alertId,
-                {
-                  jobId: resolvedJobId,
-                  category: resolvedCategory,
-                  channel: record.channel,
+          if (readyToDispatch) {
+            // Automatically wire onDeliveryRecord into the persistent ledger + in-app alert status
+            const autoPersistDeliveryRecord = async (
+              record: import('./scannerConfig').NotificationDeliveryAttemptRecord
+            ) => {
+              if (dryRun) return;
+              const alertMeta = pushAlertLookup.get(`${record.userId}:${record.alertId}`);
+              const resolvedJobId = record.jobId ?? alertMeta?.jobId ?? 'unknown';
+              const resolvedCategory = record.category ?? alertMeta?.category ?? 'match';
+
+              if (repository.recordNotificationLedgerStatus) {
+                const ledgerRes = await repository.recordNotificationLedgerStatus(
+                  record.userId,
+                  record.alertId,
+                  {
+                    jobId: resolvedJobId,
+                    category: resolvedCategory,
+                    channel: record.channel,
+                    status: record.status,
+                    attempts: record.attempts,
+                    attemptedAt: record.lastAttemptedAt,
+                    ...(record.deliveredAt ? { deliveredAt: record.deliveredAt } : {}),
+                    ...(record.deliveredTokenKeys ? { deliveredTokenKeys: record.deliveredTokenKeys } : {}),
+                    ...(record.ambiguousTokenKeys ? { ambiguousTokenKeys: record.ambiguousTokenKeys } : {}),
+                    ...(record.deliveryGuarantee ? { deliveryGuarantee: record.deliveryGuarantee } : {}),
+                    ...(record.errorClass ? { errorClass: record.errorClass } : {}),
+                    ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+                    executionId,
+                  }
+                );
+                if (ledgerRes.updated) {
+                  ledgerRecordsWritten++;
+                } else if (ledgerRes.reason !== 'already_delivered') {
+                  throw new Error(`LEDGER_PERSIST_REJECTED: ${ledgerRes.reason ?? 'unknown'}`);
+                }
+              }
+
+              if (
+                repository.recordAlertDeliveryStatus &&
+                inAppAlertKeys.has(`${record.userId}:${record.alertId}`)
+              ) {
+                await repository.recordAlertDeliveryStatus(record.userId, record.alertId, {
                   status: record.status,
                   attempts: record.attempts,
                   attemptedAt: record.lastAttemptedAt,
                   ...(record.deliveredAt ? { deliveredAt: record.deliveredAt } : {}),
                   ...(record.deliveredTokenKeys ? { deliveredTokenKeys: record.deliveredTokenKeys } : {}),
                   ...(record.ambiguousTokenKeys ? { ambiguousTokenKeys: record.ambiguousTokenKeys } : {}),
-                  ...(record.deliveryGuarantee ? { deliveryGuarantee: record.deliveryGuarantee } : {}),
                   ...(record.errorClass ? { errorClass: record.errorClass } : {}),
                   ...(record.errorCode ? { errorCode: record.errorCode } : {}),
                   executionId,
-                }
-              );
-              if (ledgerRes.updated) {
-                ledgerRecordsWritten++;
-              } else if (ledgerRes.reason === 'invalid_id' || ledgerRes.reason === 'missing_delivered_at') {
-                throw new Error(`LEDGER_PERSIST_REJECTED: ${ledgerRes.reason}`);
+                });
               }
-            }
+            };
 
-            if (
-              repository.recordAlertDeliveryStatus &&
-              inAppAlertKeys.has(`${record.userId}:${record.alertId}`)
-            ) {
-              await repository.recordAlertDeliveryStatus(record.userId, record.alertId, {
-                status: record.status,
-                attempts: record.attempts,
-                attemptedAt: record.lastAttemptedAt,
-                ...(record.deliveredAt ? { deliveredAt: record.deliveredAt } : {}),
-                ...(record.deliveredTokenKeys ? { deliveredTokenKeys: record.deliveredTokenKeys } : {}),
-                ...(record.ambiguousTokenKeys ? { ambiguousTokenKeys: record.ambiguousTokenKeys } : {}),
-                ...(record.errorClass ? { errorClass: record.errorClass } : {}),
-                ...(record.errorCode ? { errorCode: record.errorCode } : {}),
+            try {
+              fcmReport = await options.fcmDispatcher.dispatchAlerts(pushAlerts, {
                 executionId,
+                onDeliveryRecord: autoPersistDeliveryRecord,
+                signal: options.signal,
+                assertOwnership: options.assertOwnership,
               });
-            }
-          };
-
-          fcmReport = await options.fcmDispatcher.dispatchAlerts(pushAlerts, {
-            executionId,
-            onDeliveryRecord: autoPersistDeliveryRecord,
-          });
-          if ((fcmReport.deliveryPersistenceFailedCount ?? 0) > 0) {
-            deliveryLedgerPersistenceFailed = true;
-            deliveryPersistenceFailures += fcmReport.deliveryPersistenceFailedCount ?? 0;
-            for (const aid of fcmReport.deliveryPersistenceFailedAlertIds ?? []) {
-              if (!deliveryPersistenceFailedAlertIds.includes(aid)) {
-                deliveryPersistenceFailedAlertIds.push(aid);
+              if ((fcmReport.deliveryPersistenceFailedCount ?? 0) > 0) {
+                deliveryLedgerPersistenceFailed = true;
+                deliveryPersistenceFailures += fcmReport.deliveryPersistenceFailedCount ?? 0;
+                for (const aid of fcmReport.deliveryPersistenceFailedAlertIds ?? []) {
+                  if (!deliveryPersistenceFailedAlertIds.includes(aid)) {
+                    deliveryPersistenceFailedAlertIds.push(aid);
+                  }
+                }
+              }
+            } catch (dispatchErr) {
+              const msg = dispatchErr instanceof Error ? dispatchErr.message : 'FCM dispatch cancelled';
+              if (msg.includes('EXECUTION_CANCELLED:') || msg.includes('EXECUTION_TIMEOUT:')) {
+                cancelled = true;
+                lastErrorSummary = redactSensitiveText(msg, 240);
+              } else {
+                throw dispatchErr;
               }
             }
           }
@@ -3555,8 +3623,21 @@ export async function runDiscoveryPipeline(
         newJobs,
         verifiedJobs,
         pendingJobs,
+        rejectedJobs,
         updatedJobs,
         duplicatesSkipped,
+        usersProcessed,
+        alertsCreated,
+        ledgerRecordsWritten,
+        digestsRecorded,
+        digestsSkippedDuplicate,
+        ...(fcmReport
+          ? {
+              fcmDeliveredCount: fcmReport.deliveredCount,
+              fcmFailedCount: fcmReport.failedCount,
+              fcmSkippedDuplicates: fcmReport.skippedDuplicates,
+            }
+          : {}),
         retriesTotal,
         errorCategories,
         ...(lastErrorSummary ? { lastErrorSummary } : {}),
@@ -3565,6 +3646,7 @@ export async function runDiscoveryPipeline(
         ...(healthPersistenceFailed ? { healthPersistenceFailed: true } : {}),
         ...(summaryPersistenceFailed ? { summaryPersistenceFailed: true } : {}),
         ...(deliveryLedgerPersistenceFailed ? { deliveryLedgerPersistenceFailed: true } : {}),
+        ...(deliveryPersistenceFailures > 0 ? { deliveryPersistenceFailures } : {}),
         schedulerActive: false,
         autoPublishAllowed: false,
       });
@@ -3600,6 +3682,7 @@ export async function runDiscoveryPipeline(
     ledgerRecordsWritten,
     digestsRecorded,
     digestsSkippedDuplicate,
+    usersProcessed,
     skippedSourceReasons,
     fetchesSucceeded,
     fetchesFailed,
