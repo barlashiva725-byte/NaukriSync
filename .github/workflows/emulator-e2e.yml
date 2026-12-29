@@ -69,24 +69,10 @@ jobs:
             'npx tsx scripts/test-emulator-e2e.ts --preflight-only'
 
       - name: Run authenticated E2E suite against isolated Auth & Firestore emulators
+        env:
+          E2E_APP_URL: http://127.0.0.1:4173
         run: |
           firebase emulators:exec \
             --only auth,firestore \
             --project demo-naukrisync \
-            'bash -euo pipefail -c "
-              npx vite --mode test --host 127.0.0.1 --port 4173 --strictPort > /tmp/vite-e2e.log 2>&1 &
-              VITE_PID=$!
-              cleanup() {
-                kill \"$VITE_PID\" >/dev/null 2>&1 || true
-                wait \"$VITE_PID\" >/dev/null 2>&1 || true
-              }
-              trap cleanup EXIT
-              for i in $(seq 1 60); do
-                if curl -sf http://127.0.0.1:4173/ >/dev/null 2>&1; then
-                  break
-                fi
-                sleep 1
-              done
-              curl -sf http://127.0.0.1:4173/ >/dev/null
-              E2E_APP_URL=http://127.0.0.1:4173 npx tsx scripts/test-emulator-e2e.ts
-            "'
+            'bash scripts/run-emulator-e2e.sh'
