@@ -1,0 +1,83 @@
+name: NaukriSync Scanner (Manual Offline Dry-Run)
+
+# Stage 2 foundation: manual-only, offline-only dry-run execution using
+# deterministic in-memory fixtures. Zero external government portal requests,
+# zero Firebase/GCP auth, zero secrets, zero FCM sends, and zero production
+# Firestore writes.
+#
+# Intended future daily schedule (KEEP DISABLED until Stage 2 verification and
+# live-write project upgrade with Workload Identity Federation are approved):
+#   schedule:
+#     - cron: '30 12 * * *' # 12:30 UTC = 18:00 IST (Asia/Kolkata)
+
+on:
+  workflow_dispatch:
+    inputs:
+      only_automatable:
+        description: 'Limit offline dry-run fixture selection to automatable sources'
+        type: boolean
+        required: false
+        default: true
+      disable_pdf_extraction:
+        description: 'Skip PDF text extraction during this offline dry-run'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naukrisync-daily-scanner
+  cancel-in-progress: false
+
+jobs:
+  scanner-offline-dry-run:
+    name: Scanner Offline Dry-Run (In-Memory Fixtures Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NODE_ENV: production
+      SCANNER_MODE: offline
+      OFFLINE_MODE: 'true'
+      ALLOW_NETWORK: 'false'
+      DRY_RUN: 'true'
+      ENABLE_FCM: 'false'
+      ENABLE_GEMINI_EXTRACTION: 'false'
+
+    steps:
+      # Hardening note: Pin third-party actions to verified full commit SHAs
+      # against upstream GitHub releases before enabling any scheduled production run.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies from frozen Bun lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Run scanner readiness checks
+        run: npx tsx scripts/check-scanner-readiness.ts
+
+      - name: Run offline scanner CLI regression test
+        run: npx tsx scripts/test-scanner-cli.ts
+
+      - name: Run scanner CLI in forced offline dry-run mode
+        env:
+          INPUT_ONLY_AUTOMATABLE: ${{ inputs.only_automatable }}
+          INPUT_DISABLE_PDF: ${{ inputs.disable_pdf_extraction }}
+        run: |
+          CLI_ARGS="--offline --dry-run --timeout-ms 480000"
+          if [ "$INPUT_ONLY_AUTOMATABLE" != "false" ]; then
+            CLI_ARGS="$CLI_ARGS --only-automatable"
+          fi
+          if [ "$INPUT_DISABLE_PDF" = "true" ]; then
+            CLI_ARGS="$CLI_ARGS --no-pdf"
+          fi
+          npx tsx server/scanner/runScannerCli.ts $CLI_ARGS
