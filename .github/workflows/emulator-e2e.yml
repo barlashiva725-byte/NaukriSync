@@ -1,0 +1,85 @@
+name: Emulator Authenticated E2E
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naukrisync-emulator-e2e
+  cancel-in-progress: false
+
+jobs:
+  emulator-e2e:
+    name: Auth + Firestore Emulator E2E (Isolated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      CI: 'true'
+      EMULATOR_PROJECT_ID: demo-naukrisync
+      VITE_USE_FIREBASE_EMULATOR: 'true'
+      VITE_FIREBASE_EMULATOR_PROJECT_ID: demo-naukrisync
+      VITE_FIREBASE_AUTH_EMULATOR_HOST: 127.0.0.1:9099
+      VITE_FIREBASE_FIRESTORE_EMULATOR_HOST: 127.0.0.1:8080
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Temurin JDK 21 (required by Firebase CLI emulators)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies from lockfile
+        run: bun install --frozen-lockfile
+
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools@15.39.0
+
+      - name: Install matching Playwright Chromium binary
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Run emulator isolation unit tests
+        run: npx tsx scripts/test-emulator-isolation.ts
+
+      - name: Verify production build strips emulator code even when flag is set
+        run: |
+          npx vite build
+          npx tsx scripts/test-emulator-isolation.ts --check-dist
+
+      - name: Run authenticated E2E suite against isolated Auth & Firestore emulators
+        run: |
+          firebase emulators:exec \
+            --only auth,firestore \
+            --project demo-naukrisync \
+            'bash -euo pipefail -c "
+              npx vite --mode test --host 127.0.0.1 --port 4173 --strictPort > /tmp/vite-e2e.log 2>&1 &
+              VITE_PID=$!
+              cleanup() {
+                kill \"$VITE_PID\" >/dev/null 2>&1 || true
+                wait \"$VITE_PID\" >/dev/null 2>&1 || true
+              }
+              trap cleanup EXIT
+              for i in $(seq 1 60); do
+                if curl -sf http://127.0.0.1:4173/ >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 1
+              done
+              curl -sf http://127.0.0.1:4173/ >/dev/null
+              E2E_APP_URL=http://127.0.0.1:4173 npx tsx scripts/test-emulator-e2e.ts
+            "'

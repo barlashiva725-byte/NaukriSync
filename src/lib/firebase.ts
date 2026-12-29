@@ -1,6 +1,7 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { connectAuthEmulator, getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
+  connectFirestoreEmulator,
   doc,
   enableNetwork,
   getDocFromServer,
@@ -9,6 +10,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { resolveEmulatorConfig } from './firebaseEmulator';
 import {
   abortableSleep,
   createFirestoreConnectionController,
@@ -20,7 +22,37 @@ import {
 
 export type { ConnectionSnapshot, ConnectionStatus };
 
-const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const emulatorConfig =
+  !import.meta.env.PROD &&
+  (import.meta.env.MODE === 'development' || import.meta.env.MODE === 'test') &&
+  import.meta.env.VITE_USE_FIREBASE_EMULATOR === 'true'
+    ? resolveEmulatorConfig({
+        PROD: import.meta.env.PROD,
+        MODE: import.meta.env.MODE,
+        VITE_USE_FIREBASE_EMULATOR: import.meta.env.VITE_USE_FIREBASE_EMULATOR,
+        VITE_FIREBASE_EMULATOR_PROJECT_ID: import.meta.env.VITE_FIREBASE_EMULATOR_PROJECT_ID,
+        VITE_FIREBASE_AUTH_EMULATOR_HOST: import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST,
+        VITE_FIREBASE_FIRESTORE_EMULATOR_HOST: import.meta.env.VITE_FIREBASE_FIRESTORE_EMULATOR_HOST,
+      })
+    : null;
+
+const effectiveFirebaseConfig = emulatorConfig?.enabled
+  ? {
+      ...firebaseConfig,
+      projectId: emulatorConfig.projectId,
+      apiKey: 'demo-api-key',
+      authDomain: `${emulatorConfig.projectId}.firebaseapp.com`,
+    }
+  : firebaseConfig;
+
+const app: FirebaseApp =
+  getApps().length > 0 ? getApp() : initializeApp(effectiveFirebaseConfig);
+
+if (emulatorConfig?.enabled && app.options.projectId !== emulatorConfig.projectId) {
+  throw new Error(
+    `EMULATOR_CONFIG_INVALID: Existing Firebase app projectId "${app.options.projectId ?? ''}" does not match emulator projectId "${emulatorConfig.projectId}".`
+  );
+}
 
 const isBrowser = typeof window !== 'undefined';
 
@@ -43,6 +75,22 @@ function getOrInitializeFirestore(firebaseApp: FirebaseApp): Firestore {
 export const db: Firestore = getOrInitializeFirestore(app);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+if (emulatorConfig?.enabled) {
+  const emulatorGlobal = globalThis as typeof globalThis & {
+    [key: symbol]: boolean | undefined;
+  };
+  const connectedKey = Symbol.for('naukrisync.firebase.emulators.connected');
+  if (!emulatorGlobal[connectedKey]) {
+    connectAuthEmulator(auth, emulatorConfig.authUrl, { disableWarnings: true });
+    connectFirestoreEmulator(
+      db,
+      emulatorConfig.firestoreHost,
+      emulatorConfig.firestorePort
+    );
+    emulatorGlobal[connectedKey] = true;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
