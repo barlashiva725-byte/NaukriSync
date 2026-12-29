@@ -61,6 +61,13 @@ jobs:
           npx vite build
           npx tsx scripts/test-emulator-isolation.ts --check-dist
 
+      - name: Preflight named Firestore database compatibility in emulator
+        run: |
+          firebase emulators:exec \
+            --only auth,firestore \
+            --project demo-naukrisync \
+            'npx tsx scripts/test-emulator-e2e.ts --preflight-only'
+
       - name: Run authenticated E2E suite against isolated Auth & Firestore emulators
         run: |
           firebase emulators:exec \
