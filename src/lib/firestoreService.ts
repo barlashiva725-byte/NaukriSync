@@ -16,9 +16,10 @@ import {
 import {
   db,
   handleFirestoreError,
+  isAuthTokenNetworkError,
   isOfflineConnectionError,
   OperationType,
-  reconnectFirestore,
+  retryFirestoreOperation,
 } from './firebase';
 import {
   createEmptyProfile,
@@ -257,32 +258,18 @@ function isTransientOfflineError(error: unknown): boolean {
   return msg.includes('unavailable');
 }
 
-async function retryOnTransientOffline<T>(operation: () => Promise<T>): Promise<T> {
-  const delaysMs = [1500, 3000];
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
-    try {
-      return await operation();
-    } catch (error) {
-      lastError = error;
-      if (
-        attempt === delaysMs.length ||
-        !isTransientOfflineError(error) ||
-        (typeof navigator !== 'undefined' && navigator.onLine === false)
-      ) {
-        throw error;
-      }
-      await reconnectFirestore();
-      await new Promise((resolve) => setTimeout(resolve, delaysMs[attempt]));
-    }
-  }
-  throw lastError;
+async function retryOnTransientOffline<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  return retryFirestoreOperation(() => operation(), { signal });
 }
 
 export async function ensureUserProfile(
   uid: string,
   fallbackName: string,
-  fallbackEmail: string
+  fallbackEmail: string,
+  signal?: AbortSignal
 ): Promise<StudentProfile> {
   const existingPromise = inFlightEnsureProfile.get(uid);
   if (existingPromise) return existingPromise;
@@ -292,14 +279,25 @@ export async function ensureUserProfile(
     const ref = doc(db, 'users', uid);
 
     // Step 1: Read first so existing profiles never trigger an unnecessary create/write check.
-    // Retry briefly (re-enabling network) if the initial Firestore transport reports transient offline state.
+    // Retry via the shared epoch-guarded controller (bounded, paused offline/hidden, cancellable).
     try {
-      const existingSnap = await retryOnTransientOffline(() => getDoc(ref));
+      const existingSnap = await retryOnTransientOffline(() => getDoc(ref), signal);
       if (existingSnap.exists()) {
         return parseUserProfileData(existingSnap.data());
       }
     } catch (readError) {
       inFlightEnsureProfile.delete(uid);
+      if (signal?.aborted) {
+        throw readError;
+      }
+      if (isAuthTokenNetworkError(readError)) {
+        console.warn(
+          `Transient auth token network error reading ${path} (auth/network-request-failed); user can retry sync once connected.`
+        );
+        throw new Error(
+          'Fetching auth token failed: Firebase: Error (auth/network-request-failed).'
+        );
+      }
       if (isTransientOfflineError(readError)) {
         console.warn(
           `Transient Firestore offline error reading ${path}; user can retry sync once connected.`
@@ -599,7 +597,8 @@ export async function updateUserProfile(
 }
 
 export async function fetchTrackedJobs(
-  uid: string
+  uid: string,
+  signal?: AbortSignal
 ): Promise<Record<string, JobTrackingRecord>> {
   const path = `users/${uid}/trackedJobs`;
   try {
@@ -608,7 +607,7 @@ export async function fetchTrackedJobs(
       where('ownerId', '==', uid),
       limit(100)
     );
-    const snap = await retryOnTransientOffline(() => getDocs(q));
+    const snap = await retryOnTransientOffline(() => getDocs(q), signal);
     const map: Record<string, JobTrackingRecord> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data();
@@ -704,7 +703,10 @@ export async function saveTrackedJob(
   }
 }
 
-export async function fetchNotificationStates(uid: string): Promise<Record<string, boolean>> {
+export async function fetchNotificationStates(
+  uid: string,
+  signal?: AbortSignal
+): Promise<Record<string, boolean>> {
   const path = `users/${uid}/notificationStates`;
   try {
     const q = query(
@@ -712,7 +714,7 @@ export async function fetchNotificationStates(uid: string): Promise<Record<strin
       where('ownerId', '==', uid),
       limit(100)
     );
-    const snap = await retryOnTransientOffline(() => getDocs(q));
+    const snap = await retryOnTransientOffline(() => getDocs(q), signal);
     const map: Record<string, boolean> = {};
     snap.forEach((docSnap) => {
       const data = docSnap.data();
@@ -975,7 +977,7 @@ export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
  * Rules without requiring a composite index, then filters strictly to
  * `isPublished === true && verificationStatus === 'Verified Official Notification'`.
  */
-export async function fetchPublishedJobs(): Promise<JobNotification[]> {
+export async function fetchPublishedJobs(signal?: AbortSignal): Promise<JobNotification[]> {
   const path = 'jobs';
   try {
     const q = query(
@@ -983,7 +985,7 @@ export async function fetchPublishedJobs(): Promise<JobNotification[]> {
       where('isPublished', '==', true),
       limit(100)
     );
-    const snap = await retryOnTransientOffline(() => getDocs(q));
+    const snap = await retryOnTransientOffline(() => getDocs(q), signal);
     const list: JobNotification[] = [];
     snap.forEach((docSnap) => {
       const parsed = parseJobRecord(docSnap.id, docSnap.data());

@@ -1043,6 +1043,7 @@ export class InMemoryScannerRepository implements ScannerRepository {
     now: Date = new Date(),
     maxDeletes = 100
   ): Promise<{ deletedCount: number; skippedUnresolved: number }> {
+    const safeMax = Math.min(Math.max(Math.floor(maxDeletes), 1), 500);
     const unresolved = new Set<NotificationDeliveryStatus>([
       'pending',
       'partial',
@@ -1051,7 +1052,9 @@ export class InMemoryScannerRepository implements ScannerRepository {
     const nowIso = now.toISOString();
     let deletedCount = 0;
     let skippedUnresolved = 0;
-    for (const [id, rec] of Array.from(this.notificationLedger.entries()).slice(0, maxDeletes)) {
+    const eligible: Array<[string, NotificationLedgerRecord]> = [];
+
+    for (const [id, rec] of this.notificationLedger.entries()) {
       if (
         unresolved.has(rec.status) ||
         (rec.ambiguousTokenKeys?.length ?? 0) > 0 ||
@@ -1061,10 +1064,22 @@ export class InMemoryScannerRepository implements ScannerRepository {
         continue;
       }
       if (rec.retentionExpiresAt < nowIso) {
-        this.notificationLedger.delete(id);
-        deletedCount++;
+        eligible.push([id, rec]);
       }
     }
+
+    eligible.sort((a, b) => {
+      const expCmp = (a[1].retentionExpiresAt ?? '').localeCompare(b[1].retentionExpiresAt ?? '');
+      if (expCmp !== 0) return expCmp;
+      return a[0].localeCompare(b[0]);
+    });
+
+    for (const [id] of eligible) {
+      if (deletedCount >= safeMax) break;
+      this.notificationLedger.delete(id);
+      deletedCount++;
+    }
+
     return { deletedCount, skippedUnresolved };
   }
 }
@@ -3550,11 +3565,25 @@ export async function runDiscoveryPipeline(
             };
 
             try {
+              const hasRepoTokenProvider =
+                typeof repository.listUserFcmTokens === 'function' &&
+                typeof repository.deleteStaleFcmTokens === 'function';
+              const fencedTokenProvider = hasRepoTokenProvider
+                ? {
+                    listUserFcmTokens: (userId: string) => repository.listUserFcmTokens!(userId),
+                    deleteStaleFcmTokens: async (userId: string, tokenIds: string[]) => {
+                      await assertActiveExecution();
+                      return repository.deleteStaleFcmTokens!(userId, tokenIds);
+                    },
+                  }
+                : undefined;
+
               fcmReport = await options.fcmDispatcher.dispatchAlerts(pushAlerts, {
                 executionId,
                 onDeliveryRecord: autoPersistDeliveryRecord,
                 signal: options.signal,
                 assertOwnership: options.assertOwnership,
+                ...(fencedTokenProvider ? { tokenProvider: fencedTokenProvider } : {}),
               });
               if ((fcmReport.deliveryPersistenceFailedCount ?? 0) > 0) {
                 deliveryLedgerPersistenceFailed = true;

@@ -20,14 +20,85 @@ import type { DailyUserAlert, ScannerRepository } from './scannerConfig';
 import type { PipelineSummary } from './scannerService';
 import { resolvePipelineSources } from './sourceRegistry';
 
+/**
+ * Read-only notification summary provided to `onAlertsPersisted` callbacks.
+ * Excludes any dispatcher instance so custom callbacks cannot bypass
+ * `runDiscoveryPipeline()` fencing, cancellation, or delivery-ledger protections.
+ */
+export interface PersistedAlertsSummary {
+  readonly executionId: string;
+  readonly status: PipelineSummary['status'];
+  readonly alertsCreated: number;
+  readonly usersProcessed: number;
+  readonly deliveryLedgerPersistenceFailed: boolean;
+  readonly deliveryPersistenceFailures: number;
+  readonly ledgerRecordsWritten: number;
+  readonly fcm?: Readonly<{
+    mode: 'disabled_dry_run' | 'live_sent';
+    alertsConsidered: number;
+    messagesAttempted: number;
+    actualNetworkSends: number;
+    deliveredCount: number;
+    failedCount: number;
+    skippedDuplicates: number;
+    retriesPerformed: number;
+    invalidTokensDetected: number;
+    staleTokensRemoved: number;
+  }>;
+}
+
+function freezeReadOnlyAlerts(alerts: readonly DailyUserAlert[]): readonly Readonly<DailyUserAlert>[] {
+  return Object.freeze(
+    alerts.map((alert) =>
+      Object.freeze({
+        ...alert,
+        ...(Array.isArray(alert.reasons) ? { reasons: Object.freeze([...alert.reasons]) as unknown as string[] } : {}),
+        ...(Array.isArray(alert.channels) ? { channels: Object.freeze([...alert.channels]) as unknown as DailyUserAlert['channels'] } : {}),
+      })
+    )
+  );
+}
+
+function buildPersistedAlertsSummary(summary: PipelineSummary): Readonly<PersistedAlertsSummary> {
+  const fcm = summary.fcmReport
+    ? Object.freeze({
+        mode: summary.fcmReport.mode,
+        alertsConsidered: summary.fcmReport.alertsConsidered,
+        messagesAttempted: summary.fcmReport.messagesAttempted,
+        actualNetworkSends: summary.fcmReport.actualNetworkSends,
+        deliveredCount: summary.fcmReport.deliveredCount,
+        failedCount: summary.fcmReport.failedCount,
+        skippedDuplicates: summary.fcmReport.skippedDuplicates,
+        retriesPerformed: summary.fcmReport.retriesPerformed,
+        invalidTokensDetected: summary.fcmReport.invalidTokensDetected,
+        staleTokensRemoved: summary.fcmReport.staleTokensRemoved,
+      })
+    : undefined;
+
+  return Object.freeze({
+    executionId: summary.executionId,
+    status: summary.status,
+    alertsCreated: summary.alertsCreated,
+    usersProcessed: summary.usersProcessed,
+    deliveryLedgerPersistenceFailed: summary.deliveryLedgerPersistenceFailed,
+    deliveryPersistenceFailures: summary.deliveryPersistenceFailures,
+    ledgerRecordsWritten: summary.ledgerRecordsWritten,
+    ...(fcm ? { fcm } : {}),
+  });
+}
+
 export interface CloudRunServerConfig {
   repository: ScannerRepository;
   verifyBearerToken?: (token: string) => Promise<boolean> | boolean;
   fcmDispatcher?: FcmNotificationDispatcher;
+  /**
+   * Optional read-only hook invoked after `runDiscoveryPipeline()` persists alerts
+   * and completes any fenced FCM dispatch. Receives frozen alerts and a minimal
+   * read-only summary with no dispatcher access.
+   */
   onAlertsPersisted?: (
-    createdAlerts: DailyUserAlert[],
-    summary: PipelineSummary,
-    dispatcher: FcmNotificationDispatcher
+    createdAlerts: readonly Readonly<DailyUserAlert>[],
+    summary: Readonly<PersistedAlertsSummary>
   ) => Promise<void> | void;
   fetchFn?: typeof fetch;
   port?: number;
@@ -77,21 +148,25 @@ export function createCloudRunApp(config: CloudRunServerConfig): Express {
       instanceId: config.instanceId,
       requireTransactionalFencing: config.requireTransactionalFencing ?? true,
       log: config.log,
+      ...(config.fcmDispatcher ? { fcmDispatcher: config.fcmDispatcher } : {}),
       getSources: async ({ onlyAutomatable }) => {
         const { sources } = await resolvePipelineSources(config.repository, {
           onlyAutomatable,
         });
         return sources;
       },
-      onAlertsPersisted: async (createdAlerts, summary) => {
-        if (config.fcmDispatcher && createdAlerts.length > 0) {
-          if (config.onAlertsPersisted) {
-            await config.onAlertsPersisted(createdAlerts, summary, config.fcmDispatcher);
-          } else {
-            await config.fcmDispatcher.dispatchAlerts(createdAlerts);
+      ...(config.onAlertsPersisted
+        ? {
+            onAlertsPersisted: async (createdAlerts, summary) => {
+              if (createdAlerts.length > 0) {
+                await config.onAlertsPersisted!(
+                  freezeReadOnlyAlerts(createdAlerts),
+                  buildPersistedAlertsSummary(summary)
+                );
+              }
+            },
           }
-        }
-      },
+        : {}),
     })
   );
 

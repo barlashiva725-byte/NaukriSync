@@ -1,32 +1,46 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
   enableNetwork,
   getDocFromServer,
+  getFirestore,
   initializeFirestore,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  abortableSleep,
+  createFirestoreConnectionController,
+  defaultIsOfflineConnectionError,
+  isAuthTokenNetworkError,
+  type ConnectionSnapshot,
+  type ConnectionStatus,
+} from './firestoreConnection';
 
-const app = initializeApp(firebaseConfig);
+export type { ConnectionSnapshot, ConnectionStatus };
+
+const app: FirebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+
+const isBrowser = typeof window !== 'undefined';
+
+function getOrInitializeFirestore(firebaseApp: FirebaseApp): Firestore {
+  try {
+    return initializeFirestore(
+      firebaseApp,
+      {
+        ...(isBrowser ? { experimentalAutoDetectLongPolling: true } : {}),
+        ignoreUndefinedProperties: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  }
+}
 
 // Pass explicit firestoreDatabaseId provisioned by AI Studio.
-// Use auto-detected long polling so modern browsers use streaming WebChannel by default
-// while automatically falling back to long-polling behind restrictive proxies or iframes.
-const isBrowser = typeof window !== 'undefined';
-export const db = initializeFirestore(
-  app,
-  {
-    ...(isBrowser
-      ? {
-          experimentalAutoDetectLongPolling: true,
-          experimentalLongPollingOptions: { timeoutSeconds: 15 },
-        }
-      : {}),
-    ignoreUndefinedProperties: true,
-  },
-  firebaseConfig.firestoreDatabaseId
-);
+export const db: Firestore = getOrInitializeFirestore(app);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
@@ -82,91 +96,62 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-let inFlightConnectionTest: Promise<boolean> | null = null;
-let inFlightReconnect: Promise<void> | null = null;
+export { isAuthTokenNetworkError };
+export const isOfflineConnectionError = defaultIsOfflineConnectionError;
 
-export function isOfflineConnectionError(error: unknown): boolean {
-  const message =
-    error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code: unknown }).code).toLowerCase()
-      : '';
-  return (
-    code === 'unavailable' ||
-    code === 'deadline-exceeded' ||
-    message.includes('client is offline') ||
-    message.includes("backend didn't respond") ||
-    message.includes('could not reach cloud firestore') ||
-    message.includes('timeout')
-  );
+const connectionController = createFirestoreConnectionController({
+  isOnline: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+  isHidden: () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  now: () => Date.now(),
+  sleep: abortableSleep,
+  addBrowserListeners: ({ onOnline, onOffline, onVisibilityChange }) => {
+    if (!isBrowser) return () => {};
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  },
+  enableNetwork: () => enableNetwork(db),
+  probeServer: async () => {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  },
+  isOfflineError: isOfflineConnectionError,
+  warnOffline: (message) => {
+    console.warn(message);
+  },
+});
+
+export function getConnectionSnapshot(): ConnectionSnapshot {
+  return connectionController.getSnapshot();
 }
 
-export function reconnectFirestore(): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return Promise.resolve();
-  }
-  if (inFlightReconnect) return inFlightReconnect;
-  inFlightReconnect = enableNetwork(db)
-    .catch(() => {
-      // Ignore network wake failures; callers handle retry/error display cleanly.
-    })
-    .finally(() => {
-      inFlightReconnect = null;
-    });
-  return inFlightReconnect;
+export function subscribeConnectionStatus(
+  listener: (snapshot: ConnectionSnapshot) => void
+): () => void {
+  return connectionController.subscribe(listener);
 }
 
-if (isBrowser) {
-  window.addEventListener('online', () => {
-    void reconnectFirestore();
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      void reconnectFirestore();
-    }
-  });
+export function reconnectFirestore(options?: { force?: boolean }): Promise<void> {
+  return connectionController.reconnect(options);
 }
 
-function isTabHidden(): boolean {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+export function testConnection(options?: { force?: boolean }): Promise<boolean> {
+  return connectionController.probe(options);
 }
 
-export function testConnection(): Promise<boolean> {
-  if ((typeof navigator !== 'undefined' && navigator.onLine === false) || isTabHidden()) {
-    return Promise.resolve(false);
-  }
-  if (inFlightConnectionTest) return inFlightConnectionTest;
+export function retryFirestoreOperation<T>(
+  operation: (context: { epoch: number; signal?: AbortSignal }) => Promise<T>,
+  options?: { signal?: AbortSignal; delaysMs?: number[] }
+): Promise<T> {
+  return connectionController.retry(operation, options);
+}
 
-  const attempt = async (): Promise<boolean> => {
-    const delaysMs = [1500];
-    for (let i = 0; i <= delaysMs.length; i++) {
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-        return true;
-      } catch (error) {
-        if (!isOfflineConnectionError(error)) {
-          // Permission denied on nonexistent test/connection doc is expected and confirms server reachability
-          return true;
-        }
-        if (i < delaysMs.length && !isTabHidden()) {
-          await reconnectFirestore();
-          await new Promise((resolve) => setTimeout(resolve, delaysMs[i]));
-          continue;
-        }
-        console.warn(
-          'Could not reach Cloud Firestore (client is offline). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.'
-        );
-        return false;
-      }
-    }
-    return false;
-  };
-
-  inFlightConnectionTest = attempt().finally(() => {
-    inFlightConnectionTest = null;
-  });
-  return inFlightConnectionTest;
+export function markFirestoreOnline(epoch?: number): boolean {
+  return connectionController.markOnline(epoch);
 }
 
 export function getFirebaseAuthMessage(code?: string): string {

@@ -788,6 +788,9 @@ export interface ScannerRepository {
   ): Promise<{ updated: boolean; ledgerId?: string; reason?: string }>;
   listNotificationLedgerEntries?(userId: string, maxItems?: number): Promise<NotificationLedgerRecord[]>;
   cleanupNotificationLedger?(now?: Date, maxDeletes?: number): Promise<{ deletedCount: number; skippedUnresolved: number }>;
+  /** Optional FCM token store methods so fenced repositories govern stale-token cleanup. */
+  listUserFcmTokens?(userId: string): Promise<Array<{ tokenId: string; token: string }>>;
+  deleteStaleFcmTokens?(userId: string, tokenIds: string[]): Promise<number>;
   /** Optional persistent queue for two-hop detail URLs deferred beyond per-run cap. */
   listDeferredDetailUrls?(sourceId: string): Promise<string[]>;
   saveDeferredDetailUrls?(sourceId: string, urls: string[]): Promise<void>;

@@ -23,6 +23,7 @@ import {
 import { getOfficialScanSources } from './sourceRegistry';
 import { classifyScannerError } from './networkGuard';
 import { redactSensitiveText } from './retryPolicy';
+import type { FcmNotificationDispatcher } from './fcmDelivery';
 import { runDiscoveryPipeline, type PipelineSummary } from './scannerService';
 
 export interface StructuredLogEntry {
@@ -60,6 +61,8 @@ export interface DiscoveryHandlerConfig {
   requireTransactionalFencing?: boolean;
   /** Optional structured log sink (defaults to JSON stdout). Never receives PII, tokens, or secrets. */
   log?: (entry: StructuredLogEntry) => void;
+  /** Optional FCM dispatcher routed directly through runDiscoveryPipeline with fencing, cancellation, and ledger persistence. */
+  fcmDispatcher?: FcmNotificationDispatcher;
   onAlertsPersisted?: (createdAlerts: DailyUserAlert[], summary: PipelineSummary) => Promise<void> | void;
   onRunComplete?: (summary: PipelineSummary) => Promise<void> | void;
 }
@@ -173,6 +176,17 @@ function createFencedRepositoryProxy(
       ? {
           cleanupNotificationLedger: (now, maxDeletes) =>
             guardMutation(() => repo.cleanupNotificationLedger!(now, maxDeletes)),
+        }
+      : {}),
+    ...(repo.listUserFcmTokens
+      ? {
+          listUserFcmTokens: (userId) => repo.listUserFcmTokens!(userId),
+        }
+      : {}),
+    ...(repo.deleteStaleFcmTokens
+      ? {
+          deleteStaleFcmTokens: (userId, tokenIds) =>
+            guardMutation(() => repo.deleteStaleFcmTokens!(userId, tokenIds)),
         }
       : {}),
     ...(repo.listDeferredDetailUrls ? { listDeferredDetailUrls: (sourceId) => repo.listDeferredDetailUrls!(sourceId) } : {}),
@@ -600,8 +614,10 @@ export function createDiscoveryHttpHandler(config: DiscoveryHandlerConfig) {
           latestProgress = { ...latestProgress, ...partial };
         },
         signal: abortController.signal,
+        ...(config.fcmDispatcher ? { fcmDispatcher: config.fcmDispatcher } : {}),
         onAlertsSaved: async (alerts, runSummary) => {
           if (!lockLost && !abortController.signal.aborted && !runSummary.cancelled && config.onAlertsPersisted) {
+            assertOwnership();
             await config.onAlertsPersisted(alerts, runSummary);
           }
         },

@@ -66,13 +66,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
 
   useEffect(() => {
-    void testConnection();
-
     let active = true;
+    let initialProbeStarted = false;
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setEmailVerified(Boolean(firebaseUser?.emailVerified));
       setAuthReady(true);
+
+      // Run startup connectivity probe AFTER initial auth state settles so Firestore's
+      // handleCredentialChange does not tear down and restart an in-flight Listen stream.
+      // When signed in, AuthenticatedWorkspace's profile read verifies reachability directly.
+      if (!initialProbeStarted) {
+        initialProbeStarted = true;
+        if (!firebaseUser) {
+          void testConnection();
+        }
+      }
 
       if (!firebaseUser) {
         setIsAdmin(false);

@@ -2491,7 +2491,9 @@ async function run() {
 
     const res = await fsRepo.cleanupNotificationLedger(futureNow, 100);
     assert.equal(res.deletedCount, 1); // ONLY expired-ok deleted (no double count!)
-    assert.equal(res.skippedUnresolved, 6); // pending, partial, retryable, ambiguous, no-expiry, race-expired
+    // Only race-expired entered the expired-only query and was skipped transactionally;
+    // the 5 non-expiring records (pending, partial, retryable, ambiguous, no-expiry) are never scanned.
+    assert.equal(res.skippedUnresolved, 1);
     const remaining = new Set(
       (await fsRepo.listNotificationLedgerEntries('u-cln', 100)).map((r) => r.alertId)
     );

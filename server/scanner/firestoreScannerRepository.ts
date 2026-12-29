@@ -1269,56 +1269,84 @@ export class FirestoreScannerRepository implements ScannerRepository {
 
   /**
    * Deletes expired resolved ledger entries inside atomic Firestore transactions
-   * (in BOTH fenced and unfenced modes), re-reading and re-evaluating eligibility
-   * inside each transaction before deleting. Unresolved, partial, failed_retryable,
-   * ambiguous, missing-expiry, and future-expiry records are never deleted.
+   * (in BOTH fenced and unfenced modes), querying strictly on `retentionExpiresAt`
+   * with deterministic ascending order and bounded cursor pagination so unresolved,
+   * ambiguous, missing-expiry, and future records never starve eligible cleanup.
+   *
+   * Uses the automatic single-field index on `retentionExpiresAt` (no composite index required).
    */
   async cleanupNotificationLedger(
-    now: Date = new Date(),
+    now?: Date,
     maxDeletes = 100
   ): Promise<{ deletedCount: number; skippedUnresolved: number }> {
     const safeMax = Math.min(Math.max(Math.floor(maxDeletes), 1), 500);
-    const nowIso = now.toISOString();
-    const snap = await this.withRetry(() =>
-      this.db.collection(this.cols.notificationDeliveryLedger).limit(safeMax).get()
-    );
-    let deletedCount = 0;
-    let skippedUnresolved = 0;
+    const hasExplicitNow = now !== undefined;
+    const queryNowDate = now ?? this.getFenceNowDate();
+    const nowIso = queryNowDate.toISOString();
+    const pageSize = Math.min(safeMax, 100);
+    const maxPages = Math.max(5, Math.ceil(safeMax / pageSize) * 5);
     const runTx = this.assertTransactionalClient();
 
-    for (const doc of snap.docs) {
-      const d = doc.data() ?? {};
-      const status = typeof d.status === 'string' ? (d.status as NotificationDeliveryStatus) : 'pending';
-      const ambiguous = Array.isArray(d.ambiguousTokenKeys) ? d.ambiguousTokenKeys : [];
-      const expiresAt = typeof d.retentionExpiresAt === 'string' ? d.retentionExpiresAt : '';
-      if (UNRESOLVED_LEDGER_STATUSES.has(status) || ambiguous.length > 0 || !expiresAt) {
-        skippedUnresolved++;
-        continue;
+    let deletedCount = 0;
+    let skippedUnresolved = 0;
+    let cursor: FirestoreDocSnapshotLike | undefined;
+    let pagesScanned = 0;
+
+    while (deletedCount < safeMax && pagesScanned < maxPages) {
+      pagesScanned++;
+      let q = this.db
+        .collection(this.cols.notificationDeliveryLedger)
+        .where('retentionExpiresAt', '>', '')
+        .where('retentionExpiresAt', '<=', nowIso)
+        .orderBy('retentionExpiresAt', 'asc')
+        .limit(pageSize);
+      if (cursor) {
+        q = q.startAfter(cursor);
       }
-      if (expiresAt >= nowIso) continue;
-      const ref = this.db.collection(this.cols.notificationDeliveryLedger).doc(doc.id);
-      const outcome = await this.withRetry(() =>
-        runTx(async (tx): Promise<'deleted' | 'skipped' | 'missing'> => {
-          if (this.fence) {
-            const nowDate = this.getFenceNowDate();
-            await this.assertFenceInTransaction(tx, nowDate.getTime());
-          }
-          const fresh = await tx.get(ref);
-          if (!fresh.exists) return 'missing';
-          const fd = fresh.data() ?? {};
-          const fs = typeof fd.status === 'string' ? (fd.status as NotificationDeliveryStatus) : 'pending';
-          const fAmb = Array.isArray(fd.ambiguousTokenKeys) ? fd.ambiguousTokenKeys : [];
-          const fExp = typeof fd.retentionExpiresAt === 'string' ? fd.retentionExpiresAt : '';
-          if (UNRESOLVED_LEDGER_STATUSES.has(fs) || fAmb.length > 0 || !fExp || fExp >= nowIso) {
-            return 'skipped';
-          }
-          tx.delete(ref);
-          return 'deleted';
-        })
-      );
-      if (outcome === 'deleted') deletedCount++;
-      else if (outcome === 'skipped') skippedUnresolved++;
+
+      const snap = await this.withRetry(() => q.get());
+      if (snap.docs.length === 0) break;
+
+      for (const doc of snap.docs) {
+        if (deletedCount >= safeMax) break;
+        const d = doc.data() ?? {};
+        const status = typeof d.status === 'string' ? (d.status as NotificationDeliveryStatus) : 'pending';
+        const ambiguous = Array.isArray(d.ambiguousTokenKeys) ? d.ambiguousTokenKeys : [];
+        const expiresAt = typeof d.retentionExpiresAt === 'string' ? d.retentionExpiresAt : '';
+        if (UNRESOLVED_LEDGER_STATUSES.has(status) || ambiguous.length > 0 || !expiresAt) {
+          skippedUnresolved++;
+          continue;
+        }
+        if (expiresAt >= nowIso) continue;
+        const ref = this.db.collection(this.cols.notificationDeliveryLedger).doc(doc.id);
+        const outcome = await this.withRetry(() =>
+          runTx(async (tx): Promise<'deleted' | 'skipped' | 'missing'> => {
+            const txNowDate = this.getFenceNowDate();
+            if (this.fence) {
+              await this.assertFenceInTransaction(tx, txNowDate.getTime());
+            }
+            const evalNowIso = hasExplicitNow ? nowIso : txNowDate.toISOString();
+            const fresh = await tx.get(ref);
+            if (!fresh.exists) return 'missing';
+            const fd = fresh.data() ?? {};
+            const fs = typeof fd.status === 'string' ? (fd.status as NotificationDeliveryStatus) : 'pending';
+            const fAmb = Array.isArray(fd.ambiguousTokenKeys) ? fd.ambiguousTokenKeys : [];
+            const fExp = typeof fd.retentionExpiresAt === 'string' ? fd.retentionExpiresAt : '';
+            if (UNRESOLVED_LEDGER_STATUSES.has(fs) || fAmb.length > 0 || !fExp || fExp >= evalNowIso) {
+              return 'skipped';
+            }
+            tx.delete(ref);
+            return 'deleted';
+          })
+        );
+        if (outcome === 'deleted') deletedCount++;
+        else if (outcome === 'skipped') skippedUnresolved++;
+      }
+
+      if (snap.docs.length < pageSize) break;
+      cursor = snap.docs[snap.docs.length - 1];
     }
+
     return { deletedCount, skippedUnresolved };
   }
 
@@ -1363,6 +1391,7 @@ export class FirestoreScannerRepository implements ScannerRepository {
   }
 
   async listUserFcmTokens(userId: string): Promise<Array<{ tokenId: string; token: string }>> {
+    if (!isSafePathId(userId)) return [];
     const snap = await this.db
       .collection(this.cols.users)
       .doc(userId)
@@ -1377,12 +1406,13 @@ export class FirestoreScannerRepository implements ScannerRepository {
           token: typeof d.token === 'string' ? d.token : '',
         };
       })
-      .filter((row) => row.token.length >= 20);
+      .filter((row) => isSafePathId(row.tokenId) && row.token.length >= 20);
   }
 
   async deleteStaleFcmTokens(userId: string, tokenIds: string[]): Promise<number> {
-    if (tokenIds.length === 0) return 0;
-    const uniqueIds = Array.from(new Set(tokenIds.filter(Boolean)));
+    if (!isSafePathId(userId) || tokenIds.length === 0) return 0;
+    const uniqueIds = Array.from(new Set(tokenIds.filter((id) => isSafePathId(id))));
+    if (uniqueIds.length === 0) return 0;
     const col = this.db
       .collection(this.cols.users)
       .doc(userId)

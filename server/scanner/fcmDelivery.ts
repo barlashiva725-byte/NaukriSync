@@ -87,7 +87,7 @@ export interface FcmDeliveryOptions {
   getJobVerificationStatus?: (jobId: string) => DataVerificationStatus | undefined;
   /** Optional user preference provider to honor opt-outs and category preferences. */
   getUserPreferences?: (userId: string) => Promise<UserNotificationPreferences | null> | UserNotificationPreferences | null;
-  /** Optional set of already-dispatched alert IDs for cross-run dedup. */
+  /** Optional set of already-dispatched keys scoped strictly as `${userId}:${alertId}` for cross-run dedup. */
   alreadyDispatchedAlertIds?: ReadonlySet<string>;
   /** Optional callback receiving per-alert delivery attempt tracking records. */
   onDeliveryRecord?: (record: NotificationDeliveryAttemptRecord) => Promise<void> | void;
@@ -138,6 +138,8 @@ export interface FcmDispatchRuntimeOptions {
   signal?: AbortSignal;
   /** Optional distributed lock ownership check invoked before each user, alert, and FCM batch chunk. */
   assertOwnership?: () => Promise<void> | void;
+  /** Optional per-execution fenced token provider (falls back to constructor-injected provider if omitted). */
+  tokenProvider?: FcmTokenProvider;
 }
 
 const FCM_MULTICAST_LIMIT = 500;
@@ -351,6 +353,10 @@ export class FcmNotificationDispatcher {
     return this.enabled;
   }
 
+  private getActiveTokenProvider(runtimeOptions?: FcmDispatchRuntimeOptions): FcmTokenProvider {
+    return runtimeOptions?.tokenProvider ?? this.tokenProvider;
+  }
+
   private isFencingError(err: unknown): boolean {
     if (!(err instanceof Error)) return false;
     return (
@@ -368,6 +374,52 @@ export class FcmNotificationDispatcher {
     if (runtimeOptions?.assertOwnership) {
       await runtimeOptions.assertOwnership();
     }
+  }
+
+  private async sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new Error('EXECUTION_CANCELLED: FCM dispatch aborted by signal');
+      }
+      return;
+    }
+    if (!signal) {
+      await this.sleepFn(ms);
+      return;
+    }
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('EXECUTION_CANCELLED: FCM dispatch aborted by signal');
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error('EXECUTION_CANCELLED: FCM dispatch aborted during retry backoff')
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(this.sleepFn(ms))
+        .then(() => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        })
+        .catch((err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        });
+    });
   }
 
   private async emitDeliveryRecord(
@@ -401,7 +453,7 @@ export class FcmNotificationDispatcher {
       try {
         await cb(enriched);
       } catch (err) {
-        if (this.isFencingError(err)) {
+        if (this.isFencingError(err) || runtimeOptions?.signal?.aborted) {
           throw err;
         }
         allPersisted = false;
@@ -426,7 +478,8 @@ export class FcmNotificationDispatcher {
 
   private async sendBatchWithRetry(
     payload: FcmMulticastMessage,
-    report: FcmDeliveryReport
+    report: FcmDeliveryReport,
+    runtimeOptions?: FcmDispatchRuntimeOptions
   ): Promise<{ response: FcmBatchResponse | null; attemptsUsed: number; ambiguousTokens: string[] }> {
     if (!this.messagingClient) return { response: null, attemptsUsed: 0, ambiguousTokens: [] };
 
@@ -438,6 +491,7 @@ export class FcmNotificationDispatcher {
     let attemptsUsed = 0;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      await this.assertDispatchActive(runtimeOptions);
       attemptsUsed++;
       let res: FcmBatchResponse;
       try {
@@ -447,6 +501,9 @@ export class FcmNotificationDispatcher {
         });
         report.actualNetworkSends += remainingTokens.length;
       } catch (err) {
+        if (this.isFencingError(err) || runtimeOptions?.signal?.aborted) {
+          throw err;
+        }
         const errMsg = err instanceof Error ? err.message : 'batch send failed';
         const errCode =
           err && typeof err === 'object' && 'code' in err
@@ -499,7 +556,9 @@ export class FcmNotificationDispatcher {
       remainingTokens = retryTokens;
       report.retriesPerformed++;
       const delay = this.baseBackoffMs * 2 ** attempt;
-      if (delay > 0) await this.sleepFn(delay);
+      await this.assertDispatchActive(runtimeOptions);
+      if (delay > 0) await this.sleepWithSignal(delay, runtimeOptions?.signal);
+      await this.assertDispatchActive(runtimeOptions);
     }
 
     const orderedResponses: FcmSendResponse[] = payload.tokens.map(() => ({ success: false }));
@@ -598,7 +657,6 @@ export class FcmNotificationDispatcher {
       if (
         seenUserAlertKeys.has(dedupKey) ||
         externalAlreadyDispatched.has(dedupKey) ||
-        externalAlreadyDispatched.has(alert.id) ||
         alert.deliveryStatus === 'delivered'
       ) {
         report.skippedDuplicates++;
@@ -736,7 +794,8 @@ export class FcmNotificationDispatcher {
         }
         if (eligibleAlerts.length === 0) continue;
 
-        const tokenRows = await this.tokenProvider.listUserFcmTokens(userId);
+        const tokenProvider = this.getActiveTokenProvider(runtimeOptions);
+        const tokenRows = await tokenProvider.listUserFcmTokens(userId);
         // Deduplicate token strings strictly within this user
         const uniqueTokenRows = Array.from(
           new Map(tokenRows.filter((t) => t.token.length >= 20).map((t) => [t.token, t])).values()
@@ -768,6 +827,7 @@ export class FcmNotificationDispatcher {
         const staleTokenIds = new Set<string>();
 
         for (const alert of eligibleAlerts) {
+          await this.assertDispatchActive(runtimeOptions);
           const firstAttemptedAt = tsNow();
           const priorDeliveredKeys = new Set<string>(alert.deliveredTokenKeys ?? []);
           const priorAmbiguousKeys = new Set<string>(alert.ambiguousTokenKeys ?? []);
@@ -858,7 +918,11 @@ export class FcmNotificationDispatcher {
               continue;
             }
 
-            const { response: res, attemptsUsed, ambiguousTokens } = await this.sendBatchWithRetry(payload, report);
+            const { response: res, attemptsUsed, ambiguousTokens } = await this.sendBatchWithRetry(
+              payload,
+              report,
+              runtimeOptions
+            );
             alertAttempts = Math.max(alertAttempts, attemptsUsed);
             if (!res) continue;
 
@@ -897,7 +961,8 @@ export class FcmNotificationDispatcher {
                 firstErrorClass = cls;
                 firstErrorCode = code ? scrubPushText(code, 80) : undefined;
               }
-              if (code && STALE_TOKEN_ERROR_CODES.has(code) && row) {
+              const normCode = code ? code.trim().toLowerCase() : '';
+              if (normCode && STALE_TOKEN_ERROR_CODES.has(normCode) && row) {
                 staleTokenIds.add(row.tokenId);
               }
             });
@@ -1020,23 +1085,39 @@ export class FcmNotificationDispatcher {
 
         report.invalidTokensDetected += staleTokenIds.size;
         if (this.enabled && staleTokenIds.size > 0) {
-          try {
-            report.staleTokensRemoved += await this.tokenProvider.deleteStaleFcmTokens(
-              userId,
-              Array.from(staleTokenIds)
-            );
-          } catch {
+          const safeStaleIds = Array.from(staleTokenIds).filter((id) => isSafePathId(id));
+          if (safeStaleIds.length < staleTokenIds.size) {
             this.options?.log?.({
               severity: 'WARNING',
-              event: 'fcm_stale_token_cleanup_failed',
+              event: 'fcm_invalid_path_id_rejected',
               timestamp: tsNow(),
               userRef,
-              count: staleTokenIds.size,
+              count: staleTokenIds.size - safeStaleIds.length,
             });
+          }
+          if (safeStaleIds.length > 0) {
+            await this.assertDispatchActive(runtimeOptions);
+            try {
+              report.staleTokensRemoved += await tokenProvider.deleteStaleFcmTokens(
+                userId,
+                safeStaleIds
+              );
+            } catch (cleanupErr) {
+              if (this.isFencingError(cleanupErr) || runtimeOptions?.signal?.aborted) {
+                throw cleanupErr;
+              }
+              this.options?.log?.({
+                severity: 'WARNING',
+                event: 'fcm_stale_token_cleanup_failed',
+                timestamp: tsNow(),
+                userRef,
+                count: safeStaleIds.length,
+              });
+            }
           }
         }
       } catch (userErr) {
-        if (this.isFencingError(userErr)) {
+        if (this.isFencingError(userErr) || runtimeOptions?.signal?.aborted) {
           throw userErr;
         }
         // Strict per-user failure isolation: never allow one user's error to stop other users

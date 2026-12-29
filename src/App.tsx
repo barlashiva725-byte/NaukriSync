@@ -20,7 +20,13 @@ import { SourcesView } from './components/SourcesView';
 import { JobDetailView } from './components/JobDetailView';
 import { AdminView } from './components/AdminView';
 import { createEmptyProfile } from './data/indianStates';
-import { reconnectFirestore } from './lib/firebase';
+import {
+  getConnectionSnapshot,
+  isAuthTokenNetworkError,
+  isOfflineConnectionError,
+  reconnectFirestore,
+  subscribeConnectionStatus,
+} from './lib/firebase';
 import {
   createAdminJob,
   deleteAdminJob,
@@ -54,6 +60,9 @@ import type {
 function extractErrorMessage(error: unknown): string {
   const formatMsg = (raw: string): string => {
     const lower = raw.toLowerCase();
+    if (isAuthTokenNetworkError(raw)) {
+      return 'Could not reach Cloud Firestore or refresh your sign-in session right now (auth/network-request-failed). Check your internet connection, VPN, or browser extensions blocking securetoken.googleapis.com and firestore.googleapis.com, then click Retry sync.';
+    }
     if (
       lower.includes('client is offline') ||
       lower.includes('could not reach cloud firestore') ||
@@ -113,31 +122,56 @@ function AuthenticatedWorkspace() {
   }, []);
 
   const handleRetrySync = useCallback(() => {
-    void reconnectFirestore().finally(() => {
+    void reconnectFirestore({ force: true }).finally(() => {
       setReloadNonce((n) => n + 1);
     });
   }, []);
 
+  // Automatically retry data load once when Firestore recovers from an offline failure,
+  // without dismissing genuine permission or validation errors.
+  useEffect(() => {
+    if (!uid) return;
+    let prevStatus: string = getConnectionSnapshot().status;
+    const unsubscribe = subscribeConnectionStatus((snapshot) => {
+      const recovered =
+        prevStatus === 'offline' && snapshot.status === 'online';
+      prevStatus = snapshot.status;
+      if (recovered && syncError && isOfflineConnectionError(syncError)) {
+        setReloadNonce((n) => n + 1);
+      }
+    });
+    return unsubscribe;
+  }, [uid, syncError]);
+
   useEffect(() => {
     if (!uid) return;
     let cancelled = false;
+    const controller = new AbortController();
 
     const loadAll = async () => {
       setLoadingData(true);
       setSyncError(null);
       setJobsLoadError(null);
       try {
-        const fetchedProfile = await ensureUserProfile(uid, userDisplayName, userEmail);
+        const fetchedProfile = await ensureUserProfile(
+          uid,
+          userDisplayName,
+          userEmail,
+          controller.signal
+        );
+        if (cancelled) return;
         const [tracked, notifStates] = await Promise.all([
-          fetchTrackedJobs(uid),
-          fetchNotificationStates(uid),
+          fetchTrackedJobs(uid, controller.signal),
+          fetchNotificationStates(uid, controller.signal),
         ]);
+        if (cancelled) return;
 
         let published: JobNotification[] = [];
         let publishedError: string | null = null;
         try {
-          published = await fetchPublishedJobs();
+          published = await fetchPublishedJobs(controller.signal);
         } catch (err) {
+          if (cancelled) return;
           publishedError = extractErrorMessage(err);
         }
 
@@ -163,6 +197,7 @@ function AuthenticatedWorkspace() {
     void loadAll();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [uid, userDisplayName, userEmail, reloadNonce]);
 
