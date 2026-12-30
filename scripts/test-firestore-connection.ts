@@ -11,6 +11,9 @@ import path from 'node:path';
 import {
   createFirestoreConnectionController,
   defaultIsOfflineConnectionError,
+  extractFirebaseErrorCode,
+  formatSafeFirestoreDiagnostic,
+  isAlreadyInitializedFirestoreError,
   isAuthTokenNetworkError,
   type ConnectionEnvironment,
 } from '../src/lib/firestoreConnection';
@@ -508,7 +511,100 @@ async function run() {
     assert.equal(await fsHarness.controller.probe(), false);
     assert.equal(fsHarness.stats().warnings.length, 1);
     assert.match(fsHarness.stats().warnings[0], /firestore\.googleapis\.com/);
+    assert.match(fsHarness.stats().warnings[0], /probe test\/connection/);
     fsHarness.controller.dispose();
+  });
+
+  await test('13. extractFirebaseErrorCode and offline classifier handle [code=unavailable]: The operation could not be completed', () => {
+    const sdkErr = Object.assign(new Error('The operation could not be completed'), {
+      code: 'unavailable',
+    });
+    assert.equal(extractFirebaseErrorCode(sdkErr), 'unavailable');
+    assert.equal(defaultIsOfflineConnectionError(sdkErr), true);
+
+    const wrappedErr = new Error(
+      'FirebaseError: [code=unavailable]: The operation could not be completed'
+    );
+    assert.equal(extractFirebaseErrorCode(wrappedErr), 'unavailable');
+    assert.equal(defaultIsOfflineConnectionError(wrappedErr), true);
+
+    const deadlineErr = Object.assign(new Error('Request timed out'), {
+      code: 'deadline-exceeded',
+    });
+    assert.equal(extractFirebaseErrorCode(deadlineErr), 'deadline-exceeded');
+    assert.equal(defaultIsOfflineConnectionError(deadlineErr), true);
+
+    const unrelatedGeneric = new Error('The operation could not be completed');
+    assert.equal(extractFirebaseErrorCode(unrelatedGeneric), undefined);
+    assert.equal(defaultIsOfflineConnectionError(unrelatedGeneric), false);
+  });
+
+  await test('14. formatSafeFirestoreDiagnostic preserves operation/code and redacts tokens and API keys', () => {
+    const leakyErr = Object.assign(
+      new Error(
+        'Failed with Bearer eyJhbGciOiJSUzI1NiJ9.abcdef123456.sig and ?key=AIzaSySecretKey1234567890123456789&token=supersecret'
+      ),
+      { code: 'unavailable' }
+    );
+    const diag = formatSafeFirestoreDiagnostic('GET users/u1', leakyErr);
+    assert.match(diag, /GET users\/u1/);
+    assert.match(diag, /code=unavailable/);
+    assert.equal(diag.includes('eyJhbGciOiJSUzI1NiJ9'), false);
+    assert.equal(diag.includes('AIzaSySecretKey'), false);
+    assert.equal(diag.includes('supersecret'), false);
+    assert.match(diag, /\[redacted\]/);
+  });
+
+  await test('15. initializeFirestore fallback handles only duplicate-init errors and rethrows genuine errors', () => {
+    const alreadyStarted = Object.assign(
+      new Error('Firestore has already been started and its settings can no longer be changed.'),
+      { code: 'failed-precondition' }
+    );
+    assert.equal(isAlreadyInitializedFirestoreError(alreadyStarted), true);
+
+    const badDatabase = Object.assign(
+      new Error('Invalid database configuration.'),
+      { code: 'invalid-argument' }
+    );
+    assert.equal(isAlreadyInitializedFirestoreError(badDatabase), false);
+
+    const otherPrecondition = Object.assign(
+      new Error('Query requires an index.'),
+      { code: 'failed-precondition' }
+    );
+    assert.equal(isAlreadyInitializedFirestoreError(otherPrecondition), false);
+
+    const firebaseSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firebase.ts'), 'utf8');
+    assert.match(firebaseSrc, /isAlreadyInitializedFirestoreError\(error\)/);
+    assert.match(firebaseSrc, /throw error;/);
+    assert.equal(/catch\s*\{\s*return getFirestore/.test(firebaseSrc), false);
+  });
+
+  await test('16. markOffline, probe warnings, and App extractErrorMessage preserve original unavailable code', async () => {
+    const h = createHarness({
+      online: true,
+      probeImpl: async () => {
+        throw Object.assign(new Error('The operation could not be completed'), {
+          code: 'unavailable',
+        });
+      },
+    });
+    assert.equal(await h.controller.probe(), false);
+    assert.equal(h.controller.getSnapshot().status, 'offline');
+    assert.match(h.controller.getSnapshot().lastError ?? '', /\[code=unavailable\]/);
+    assert.match(h.stats().warnings[0], /code=unavailable/);
+    h.controller.dispose();
+
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert.match(appSrc, /isOfflineConnectionError\(candidate\)/);
+    assert.match(appSrc, /parsed\.code/);
+
+    const svcSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firestoreService.ts'), 'utf8');
+    assert.equal(
+      svcSrc.includes("throw new Error('Failed to get document because the client is offline.')"),
+      false
+    );
+    assert.match(svcSrc, /\[code=\$\{readCode\}\]/);
   });
 
   console.log(`\nALL ${passed} FIRESTORE CONNECTION REGRESSION TESTS PASSED.`);

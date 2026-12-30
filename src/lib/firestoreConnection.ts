@@ -44,13 +44,60 @@ const DEFAULT_RECONNECT_COOLDOWN_MS = 5_000;
 const DEFAULT_RETRY_DELAYS_MS = [1_500, 3_000];
 const DEFAULT_RECOVERY_BACKOFF_MS = [5_000, 10_000, 20_000];
 
+export function extractFirebaseErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const rawCode = (error as { code: unknown }).code;
+    if (typeof rawCode === 'string' && rawCode.trim() && rawCode.trim() !== 'unknown') {
+      return rawCode.trim().toLowerCase();
+    }
+  }
+  const message =
+    error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  if (!message) return undefined;
+  const bracketCode = message.match(/\[code=([a-z0-9/_-]+)\]/i);
+  if (bracketCode?.[1]) return bracketCode[1].toLowerCase();
+  const authParen = message.match(/\((auth\/[a-z0-9-]+)\)/i);
+  if (authParen?.[1]) return authParen[1].toLowerCase();
+  const wrappedTag = message.match(/\[[a-z0-9_]+:([a-z0-9/_-]+)\]/i);
+  if (wrappedTag?.[1] && wrappedTag[1].toLowerCase() !== 'unknown') {
+    return wrappedTag[1].toLowerCase();
+  }
+  return undefined;
+}
+
+export function sanitizeDiagnosticMessage(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:key|token|access_token|id_token|apiKey)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*\b/g, '[redacted-jwt]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+export function formatSafeFirestoreDiagnostic(operation: string, error: unknown): string {
+  const code = extractFirebaseErrorCode(error) ?? 'unknown';
+  const rawMessage =
+    error instanceof Error ? error.message : String(error ?? 'Unknown Firestore error');
+  const safeMessage = sanitizeDiagnosticMessage(rawMessage);
+  return `[Firestore ${operation}] code=${code}: ${safeMessage}`;
+}
+
+export function isAlreadyInitializedFirestoreError(error: unknown): boolean {
+  const code = extractFirebaseErrorCode(error);
+  const message =
+    error instanceof Error ? error.message : String(error ?? '');
+  return (
+    code === 'failed-precondition' &&
+    /already been (started|initialized|called)/i.test(message)
+  ) || /firestore has already been (started|initialized)/i.test(message);
+}
+
 export function isAuthTokenNetworkError(error: unknown): boolean {
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code: unknown }).code).toLowerCase()
-      : '';
+  const code = extractFirebaseErrorCode(error) ?? '';
   return (
     code === 'auth/network-request-failed' ||
     message.includes('auth/network-request-failed') ||
@@ -63,10 +110,7 @@ export function defaultIsOfflineConnectionError(error: unknown): boolean {
   if (isAuthTokenNetworkError(error)) return true;
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? String((error as { code: unknown }).code).toLowerCase()
-      : '';
+  const code = extractFirebaseErrorCode(error) ?? '';
   return (
     code === 'unavailable' ||
     code === 'deadline-exceeded' ||
@@ -219,8 +263,13 @@ export function createFirestoreConnectionController(
   const markOffline = (error: unknown, expectedEpoch?: number): boolean => {
     if (disposed) return false;
     if (expectedEpoch !== undefined && expectedEpoch !== epoch) return false;
-    const message =
+    const rawMessage =
       error instanceof Error ? error.message : String(error ?? 'Firestore unreachable.');
+    const code = extractFirebaseErrorCode(error);
+    const message =
+      code && !rawMessage.toLowerCase().includes(`[code=${code}]`)
+        ? `[code=${code}] ${sanitizeDiagnosticMessage(rawMessage)}`
+        : sanitizeDiagnosticMessage(rawMessage);
     setState('offline', message);
     scheduleRecoveryIfNeeded(epoch);
     return true;
@@ -329,10 +378,11 @@ export function createFirestoreConnectionController(
             return true;
           }
           markOffline(retryError, activeEpoch);
+          const retryCode = extractFirebaseErrorCode(retryError) ?? 'unknown';
           env.warnOffline(
             isAuthTokenNetworkError(retryError)
-              ? 'Could not reach Firebase Authentication to refresh your auth token (auth/network-request-failed). Check your network connection, VPN/extensions blocking securetoken.googleapis.com or identitytoolkit.googleapis.com, and retry.'
-              : 'Could not reach Cloud Firestore (client is offline). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.'
+              ? `Could not reach Firebase Authentication to refresh your auth token during probe test/connection (code=${retryCode}, auth/network-request-failed). Check your network connection, VPN/extensions blocking securetoken.googleapis.com or identitytoolkit.googleapis.com, and retry.`
+              : `Could not reach Cloud Firestore (client is offline) during probe test/connection (code=${retryCode}). Check your network connection, VPN/extensions blocking firestore.googleapis.com, or Firebase configuration.`
           );
           return false;
         }

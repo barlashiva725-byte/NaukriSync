@@ -15,12 +15,17 @@ import {
   abortableSleep,
   createFirestoreConnectionController,
   defaultIsOfflineConnectionError,
+  extractFirebaseErrorCode,
+  formatSafeFirestoreDiagnostic,
+  isAlreadyInitializedFirestoreError,
   isAuthTokenNetworkError,
+  sanitizeDiagnosticMessage,
   type ConnectionSnapshot,
   type ConnectionStatus,
 } from './firestoreConnection';
 
 export type { ConnectionSnapshot, ConnectionStatus };
+export { extractFirebaseErrorCode, formatSafeFirestoreDiagnostic };
 
 const emulatorConfig =
   !import.meta.env.PROD &&
@@ -57,6 +62,10 @@ if (emulatorConfig?.enabled && app.options.projectId !== emulatorConfig.projectI
 const isBrowser = typeof window !== 'undefined';
 
 function getOrInitializeFirestore(firebaseApp: FirebaseApp): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId?.trim();
+  if (!databaseId) {
+    throw new Error('FIREBASE_CONFIG_INVALID: Missing firestoreDatabaseId in firebase-applet-config.json.');
+  }
   try {
     return initializeFirestore(
       firebaseApp,
@@ -64,10 +73,14 @@ function getOrInitializeFirestore(firebaseApp: FirebaseApp): Firestore {
         ...(isBrowser ? { experimentalAutoDetectLongPolling: true } : {}),
         ignoreUndefinedProperties: true,
       },
-      firebaseConfig.firestoreDatabaseId
+      databaseId
     );
-  } catch {
-    return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+  } catch (error) {
+    if (isAlreadyInitializedFirestoreError(error)) {
+      return getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+    }
+    console.error(formatSafeFirestoreDiagnostic(`initializeFirestore(${databaseId})`, error));
+    throw error;
   }
 }
 
@@ -103,6 +116,7 @@ export enum OperationType {
 
 export interface FirestoreErrorInfo {
   error: string;
+  code?: string;
   operationType: OperationType;
   path: string | null;
   authInfo: {
@@ -123,8 +137,11 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const code = extractFirebaseErrorCode(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: sanitizeDiagnosticMessage(rawMessage),
+    ...(code ? { code } : {}),
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,

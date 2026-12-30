@@ -15,6 +15,8 @@ import {
 } from 'firebase/firestore';
 import {
   db,
+  extractFirebaseErrorCode,
+  formatSafeFirestoreDiagnostic,
   handleFirestoreError,
   isAuthTokenNetworkError,
   isOfflineConnectionError,
@@ -291,18 +293,30 @@ export async function ensureUserProfile(
         throw readError;
       }
       if (isAuthTokenNetworkError(readError)) {
+        const readCode = extractFirebaseErrorCode(readError) ?? 'auth/network-request-failed';
         console.warn(
-          `Transient auth token network error reading ${path} (auth/network-request-failed); user can retry sync once connected.`
+          `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
         );
-        throw new Error(
-          'Fetching auth token failed: Firebase: Error (auth/network-request-failed).'
+        throw Object.assign(
+          new Error(
+            `Fetching auth token failed during GET ${path} (code=${readCode}, auth/network-request-failed).`
+          ),
+          { code: readCode }
         );
       }
       if (isTransientOfflineError(readError)) {
+        const readCode = extractFirebaseErrorCode(readError) ?? 'unavailable';
+        const rawMsg =
+          readError instanceof Error ? readError.message : String(readError ?? '');
         console.warn(
-          `Transient Firestore offline error reading ${path}; user can retry sync once connected.`
+          `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
         );
-        throw new Error('Failed to get document because the client is offline.');
+        throw Object.assign(
+          new Error(
+            `Could not reach Cloud Firestore during GET ${path} [code=${readCode}]: ${rawMsg || 'The operation could not be completed'}`
+          ),
+          { code: readCode }
+        );
       }
       handleFirestoreError(readError, OperationType.GET, path);
     }
@@ -963,7 +977,12 @@ export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
     const snap = await retryOnTransientOffline(() => getDoc(doc(db, 'admins', uid)));
     if (!snap.exists()) return false;
     return snap.data()?.active === true;
-  } catch {
+  } catch (error) {
+    if (isOfflineConnectionError(error) || isAuthTokenNetworkError(error)) {
+      console.warn(
+        `${formatSafeFirestoreDiagnostic(`GET admins/${uid}`, error)}; failing closed for admin check.`
+      );
+    }
     return false;
   }
 }

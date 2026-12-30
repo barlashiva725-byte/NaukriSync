@@ -21,6 +21,7 @@ import { JobDetailView } from './components/JobDetailView';
 import { AdminView } from './components/AdminView';
 import { createEmptyProfile } from './data/indianStates';
 import {
+  extractFirebaseErrorCode,
   getConnectionSnapshot,
   isAuthTokenNetworkError,
   isOfflineConnectionError,
@@ -58,26 +59,37 @@ import type {
 } from './types';
 
 function extractErrorMessage(error: unknown): string {
-  const formatMsg = (raw: string): string => {
+  const formatMsg = (raw: string, explicitCode?: string): string => {
+    const candidate = explicitCode ? { code: explicitCode, message: raw } : raw;
+    const code = explicitCode ?? extractFirebaseErrorCode(raw);
     const lower = raw.toLowerCase();
-    if (isAuthTokenNetworkError(raw)) {
-      return 'Could not reach Cloud Firestore or refresh your sign-in session right now (auth/network-request-failed). Check your internet connection, VPN, or browser extensions blocking securetoken.googleapis.com and firestore.googleapis.com, then click Retry sync.';
+    if (isAuthTokenNetworkError(candidate)) {
+      return `Could not reach Cloud Firestore or refresh your sign-in session right now (${code ?? 'auth/network-request-failed'}). Check your internet connection, VPN, or browser extensions blocking securetoken.googleapis.com and firestore.googleapis.com, then click Retry sync.`;
     }
     if (
+      isOfflineConnectionError(candidate) ||
       lower.includes('client is offline') ||
       lower.includes('could not reach cloud firestore') ||
-      lower.includes('backend didn\'t respond')
+      lower.includes("backend didn't respond")
     ) {
-      return 'Could not reach Cloud Firestore right now. Check your internet connection, VPN, or browser extensions blocking firestore.googleapis.com, then click Retry sync.';
+      const codeHint = code ? ` (code: ${code})` : '';
+      return `Could not reach Cloud Firestore right now${codeHint}. Check your internet connection, VPN, or browser extensions blocking firestore.googleapis.com, then click Retry sync.`;
     }
-    return raw;
+    return code && !lower.includes(code) ? `${raw} (code: ${code})` : raw;
   };
   if (error instanceof Error) {
+    const directCode = extractFirebaseErrorCode(error);
     try {
       const parsed = JSON.parse(error.message);
-      if (parsed && typeof parsed.error === 'string') return formatMsg(parsed.error);
+      if (parsed && typeof parsed.error === 'string') {
+        const parsedCode =
+          typeof parsed.code === 'string' && parsed.code.trim()
+            ? parsed.code.trim()
+            : directCode;
+        return formatMsg(parsed.error, parsedCode);
+      }
     } catch {
-      return formatMsg(error.message);
+      return formatMsg(error.message, directCode);
     }
   }
   return 'Unable to sync with Cloud Firestore right now.';
