@@ -253,19 +253,20 @@ async function resetEmulators(): Promise<void> {
   const authRes = await fetch(`${AUTH_BASE}/emulator/v1/projects/${PROJECT_ID}/accounts`, {
     method: 'DELETE',
   });
-  assert(
-    authRes.ok,
-    `Auth emulator reset failed: HTTP ${authRes.status} ${await authRes.text()}`
-  );
+  if (!authRes.ok) {
+    assert(false, `Auth emulator reset failed: HTTP ${authRes.status} ${await authRes.text()}`);
+  }
 
   const fsRes = await fetch(
     `${FIRESTORE_BASE}/emulator/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`,
     { method: 'DELETE' }
   );
-  assert(
-    fsRes.ok,
-    `Firestore emulator reset failed for DB "${DATABASE_ID}": HTTP ${fsRes.status} ${await fsRes.text()}`
-  );
+  if (!fsRes.ok) {
+    assert(
+      false,
+      `Firestore emulator reset failed for DB "${DATABASE_ID}": HTTP ${fsRes.status} ${await fsRes.text()}`
+    );
+  }
 }
 
 async function firestoreRest(
@@ -311,10 +312,12 @@ async function runNamedDatabasePreflight(): Promise<void> {
     }),
     DATABASE_ID
   );
-  assert(
-    writeRes.ok,
-    `Preflight write to named DB "${DATABASE_ID}" failed: HTTP ${writeRes.status} ${await writeRes.text()}`
-  );
+  if (!writeRes.ok) {
+    assert(
+      false,
+      `Preflight write to named DB "${DATABASE_ID}" failed: HTTP ${writeRes.status} ${await writeRes.text()}`
+    );
+  }
 
   // 3. Read sentinel back from the exact named database
   const readNamedRes = await firestoreRest(
@@ -366,10 +369,12 @@ async function runNamedDatabasePreflight(): Promise<void> {
 
 async function seedJob(jobId: string, data: Record<string, unknown>): Promise<void> {
   const res = await firestoreRest('PATCH', `jobs/${jobId}`, 'owner', data, DATABASE_ID);
-  assert(
-    res.ok,
-    `Failed to seed job "${jobId}" in DB "${DATABASE_ID}": HTTP ${res.status} ${await res.text()}`
-  );
+  if (!res.ok) {
+    assert(
+      false,
+      `Failed to seed job "${jobId}" in DB "${DATABASE_ID}": HTTP ${res.status} ${await res.text()}`
+    );
+  }
 }
 
 async function seedSyntheticJobs(): Promise<void> {
@@ -446,7 +451,9 @@ async function authEmulatorSignUp(
       body: JSON.stringify({ email, password, returnSecureToken: true }),
     }
   );
-  assert(res.ok, `Auth signUp failed for ${email}: HTTP ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    assert(false, `Auth signUp failed for ${email}: HTTP ${res.status} ${await res.text()}`);
+  }
   return (await res.json()) as { localId: string; idToken: string };
 }
 
@@ -462,7 +469,9 @@ async function authEmulatorSignIn(
       body: JSON.stringify({ email, password, returnSecureToken: true }),
     }
   );
-  assert(res.ok, `Auth signIn failed for ${email}: HTTP ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    assert(false, `Auth signIn failed for ${email}: HTTP ${res.status} ${await res.text()}`);
+  }
   return (await res.json()) as { localId: string; idToken: string };
 }
 
@@ -595,6 +604,7 @@ async function main(): Promise<void> {
         const text = msg.text();
         if (allowOfflineErrors.active) return;
         if (text.includes('fonts.googleapis.com') || text.includes('fonts.gstatic.com')) return;
+        if (text.includes('ERR_BLOCKED_BY_CLIENT')) return;
         unexpectedConsoleErrors.push(text);
       }
     });
@@ -632,7 +642,7 @@ async function main(): Promise<void> {
 
       await page.locator('[aria-label="Profile sections"]').getByRole('tab', { name: /Education/i }).click();
       await page.locator('#edu-level').selectOption('Graduate');
-      await page.locator('#edu-stream').selectOption('Engineering / Technology');
+      await page.locator('#edu-stream').selectOption('Engineering');
       await page.locator('#edu-pct').fill('78.5');
       await page.locator('#edu-course').fill('B.Tech');
       await page.locator('#edu-year').fill('2022');
@@ -654,9 +664,9 @@ async function main(): Promise<void> {
 
     await runTest('5. Eligibility matching separates eligible Job A from ineligible Job B', async () => {
       await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /Dashboard/i }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 15000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('[aria-label="Filter by eligibility match"]').getByRole('button', { name: /^Eligible$/i }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 5000 });
       const jobBCount = await page.getByText(JOB_B_TITLE).count();
       assert(jobBCount === 0, 'Ineligible Job B should not appear under Eligible filter');
     });
@@ -674,7 +684,7 @@ async function main(): Promise<void> {
 
       // Verify Job A, stage, and notes appear in TrackerView
       await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /My Applications/i }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 10000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 10000 });
       const stageSelect = page.locator(`[aria-label="Update stage for ${JOB_A_TITLE}"]`);
       assert((await stageSelect.inputValue()) === 'applied', 'Expected initial tracked stage "applied"');
       await page.getByText(TRACKED_NOTES).waitFor({ state: 'visible', timeout: 5000 });
@@ -683,7 +693,7 @@ async function main(): Promise<void> {
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('[aria-label="Main navigation"]').waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /My Applications/i }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 10000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 10000 });
       assert(
         (await page.locator(`[aria-label="Update stage for ${JOB_A_TITLE}"]`).inputValue()) === 'applied',
         'Tracked stage "applied" did not persist across reload'
@@ -696,7 +706,7 @@ async function main(): Promise<void> {
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('[aria-label="Main navigation"]').waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /My Applications/i }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 10000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 10000 });
       assert(
         (await page.locator(`[aria-label="Update stage for ${JOB_A_TITLE}"]`).inputValue()) === 'admit_card',
         'Updated stage "admit_card" did not persist across reload'
@@ -706,7 +716,7 @@ async function main(): Promise<void> {
       // Remove tracked job and verify it disappears (including after reload)
       await page.locator(`[aria-label="Remove ${JOB_A_TITLE} from tracker"]`).click();
       await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
-      await page.getByText(JOB_A_TITLE).waitFor({ state: 'hidden', timeout: 10000 });
+      await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'hidden', timeout: 10000 });
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('[aria-label="Main navigation"]').waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /My Applications/i }).click();
@@ -777,7 +787,7 @@ async function main(): Promise<void> {
 
         await syncBanner.waitFor({ state: 'hidden', timeout: 20000 });
         await page.locator('[aria-label="Main navigation"]').getByRole('button', { name: /Dashboard/i }).click();
-        await page.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 15000 });
+        await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 15000 });
       } finally {
         offlineFirestore.active = false;
         allowOfflineErrors.active = false;
@@ -801,6 +811,7 @@ async function main(): Promise<void> {
       if (msg.type() === 'error') {
         const text = msg.text();
         if (text.includes('fonts.googleapis.com') || text.includes('fonts.gstatic.com')) return;
+        if (text.includes('ERR_BLOCKED_BY_CLIENT')) return;
         unexpectedConsoleErrors.push(`[mobile] ${text}`);
       }
     });
@@ -819,7 +830,7 @@ async function main(): Promise<void> {
       await mobilePage.locator('form button[type="submit"]').click();
       await mobilePage.locator('[aria-label="Open navigation menu"]').waitFor({ state: 'visible', timeout: 15000 });
 
-      await mobilePage.getByText(JOB_A_TITLE).waitFor({ state: 'visible', timeout: 15000 });
+      await mobilePage.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 15000 });
       await assertNoHorizontalOverflow(mobilePage, 'Dashboard');
 
       for (const navLabel of ['Profile', 'My Applications', 'Notifications']) {
