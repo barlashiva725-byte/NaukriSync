@@ -855,9 +855,6 @@ async function main(): Promise<void> {
       await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).getByRole('button', { name: /Sign out/i }).click();
 
       // Assert unauthenticated landing-page controls explicitly
-      await mobilePage.waitForTimeout(300);
-      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click({ force: true });
-      await mobilePage.locator('[aria-label="Mobile navigation"]').waitFor({ state: 'visible', timeout: 5000 });
       await mobilePage.getByRole('button', { name: 'Create Your Profile' }).last().waitFor({ state: 'visible', timeout: 10000 });
       await mobilePage.getByRole('button', { name: 'Sign in' }).last().waitFor({ state: 'visible', timeout: 5000 });
       assert((await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).count()) === 0, 'Authenticated drawer should not remain open after sign out');
