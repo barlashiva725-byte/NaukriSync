@@ -254,7 +254,7 @@ export function ProfileView({ profile, saving, onSaveProfile }: ProfileViewProps
   const hintCls = 'text-xs text-[#64748B] dark:text-[#94A3B8] mt-1';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 max-w-full overflow-x-hidden">
       {saveError && !reviewOpen && (
         <div
           role="alert"
@@ -265,7 +265,7 @@ export function ProfileView({ profile, saving, onSaveProfile }: ProfileViewProps
         </div>
       )}
       {/* Header summary strip */}
-      <div className={`${cardCls} p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6`}>
+      <div className={`${cardCls} p-6 max-w-full min-w-0 flex flex-col lg:flex-row lg:items-center justify-between gap-6`}>
         <div className="flex items-center gap-4 min-w-0">
           {!avatarError ? (
             <img

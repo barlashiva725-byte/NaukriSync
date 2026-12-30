@@ -323,7 +323,7 @@ export function AppShell({
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="flex-1 min-w-0 max-w-full overflow-x-hidden flex flex-col">
         <header className="sticky top-0 z-30 h-14 lg:h-16 bg-white/95 dark:bg-[#111B2E]/95 backdrop-blur-sm border-b border-[#E2E8F0] dark:border-[#334155] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -395,7 +395,7 @@ export function AppShell({
 
         <main
           id="workspace-main"
-          className="flex-1 w-full max-w-[1240px] mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8"
+          className="flex-1 w-full max-w-[1240px] min-w-0 overflow-x-hidden mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8"
         >
           {children}
         </main>

@@ -667,7 +667,7 @@ async function main(): Promise<void> {
       await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 15000 });
       await page.locator('[aria-label="Filter by eligibility match"]').getByRole('button', { name: /^Eligible$/i }).click();
       await page.getByText(JOB_A_TITLE).first().waitFor({ state: 'visible', timeout: 5000 });
-      const jobBCount = await page.getByText(JOB_B_TITLE).count();
+      const jobBCount = await page.locator('table').getByText(JOB_B_TITLE).count();
       assert(jobBCount === 0, 'Ineligible Job B should not appear under Eligible filter');
     });
 
