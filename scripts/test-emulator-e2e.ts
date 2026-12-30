@@ -855,6 +855,7 @@ async function main(): Promise<void> {
       await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).getByRole('button', { name: /Sign out/i }).click();
 
       // Assert unauthenticated landing-page controls explicitly
+      await mobilePage.waitForTimeout(2000);
       await mobilePage.reload({ waitUntil: 'domcontentloaded' });
       await mobilePage.getByRole('button', { name: 'Create Your Profile' }).last().waitFor({ state: 'visible', timeout: 20000 });
       await mobilePage.getByRole('button', { name: 'Sign in' }).last().waitFor({ state: 'visible', timeout: 5000 });
