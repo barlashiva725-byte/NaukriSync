@@ -403,4 +403,47 @@ test('Admin review visibility into pending/sample/draft records is preserved', (
   assert.match(adminViewSrc, /VERIFICATION_STATUSES/);
 });
 
+// 11. Verified status without official-source evidence is rejected
+test('Verified Official Notification records missing official URL, PDF URL, or lastVerifiedDate are excluded', () => {
+  const missingOfficialUrl = makeJob({ id: 'no-official-url', officialUrl: '' });
+  const missingPdfUrl = makeJob({ id: 'no-pdf-url', officialPdfUrl: '' });
+  const missingVerifiedDate = makeJob({ id: 'no-verified-date', lastVerifiedDate: '' });
+  const badVerifiedDate = makeJob({ id: 'bad-verified-date', lastVerifiedDate: '21-12-2026' });
+  const unsafeOfficialUrl = makeJob({
+    id: 'unsafe-official-url',
+    officialUrl: 'javascript:alert(1)',
+  });
+  const unsafePdfUrl = makeJob({
+    id: 'unsafe-pdf-url',
+    officialPdfUrl: 'data:text/html,<script>alert(1)</script>',
+  });
+
+  const invalidRecords = [
+    missingOfficialUrl,
+    missingPdfUrl,
+    missingVerifiedDate,
+    badVerifiedDate,
+    unsafeOfficialUrl,
+    unsafePdfUrl,
+  ];
+  for (const rec of invalidRecords) {
+    assert.equal(isVerifiedPublishedJob(rec), false, `${rec.id} must fail isVerifiedPublishedJob`);
+  }
+  assert.deepEqual(filterVerifiedOpenJobs(invalidRecords, FIXED_NOW), []);
+});
+
+// 12. App create/update handlers and fetchPublishedJobs gate normal-user listings via isVerifiedPublishedJob
+test('App create/update handlers and fetchPublishedJobs enforce isVerifiedPublishedJob', () => {
+  const appSrc = read('src/App.tsx');
+  assert.match(appSrc, /if \(isVerifiedPublishedJob\(created\)\)/);
+  assert.match(appSrc, /return isVerifiedPublishedJob\(updated\) \? \[updated, \.\.\.rest\] : rest;/);
+
+  const firestoreSrc = read('src/lib/firestoreService.ts');
+  const startIdx = firestoreSrc.indexOf('export async function fetchPublishedJobs');
+  const endIdx = firestoreSrc.indexOf('export async function fetchAllJobsForAdmin');
+  assert.ok(startIdx !== -1 && endIdx > startIdx);
+  const fnBody = firestoreSrc.slice(startIdx, endIdx);
+  assert.match(fnBody, /isVerifiedPublishedJob\(parsed\)/);
+});
+
 console.log(`\nAll ${passed} dashboard verified-jobs regression checks passed.`);

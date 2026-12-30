@@ -440,7 +440,7 @@ function AuthenticatedWorkspace() {
     try {
       const created = await createAdminJob(job, { uid, email: userEmail }, actionNote);
       setAdminJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)]);
-      if (created.isPublished) {
+      if (isVerifiedPublishedJob(created)) {
         setFirestoreJobs((prev) => [created, ...prev.filter((j) => j.id !== created.id)]);
       }
       showToast('Recruitment notification created.');
@@ -473,7 +473,7 @@ function AuthenticatedWorkspace() {
       setAdminJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
       setFirestoreJobs((prev) => {
         const rest = prev.filter((j) => j.id !== updated.id);
-        return updated.isPublished ? [updated, ...rest] : rest;
+        return isVerifiedPublishedJob(updated) ? [updated, ...rest] : rest;
       });
       showToast('Notification updated.');
       return { ok: true };

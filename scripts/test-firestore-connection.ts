@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  createAuthCheckCoordinator,
   createFirestoreConnectionController,
+  createKeyedAbortableSingleFlight,
   defaultIsOfflineConnectionError,
   extractFirebaseErrorCode,
   formatSafeFirestoreDiagnostic,
@@ -605,6 +607,263 @@ async function run() {
       false
     );
     assert.match(svcSrc, /\[code=\$\{readCode\}\]/);
+  });
+
+  await test('17. Explicit non-offline Firestore codes take precedence over message-based network/auth heuristics', () => {
+    const cases = [
+      { code: 'permission-denied', message: 'Fetching auth token failed: network timeout offline unavailable' },
+      { code: 'unauthenticated', message: 'Fetching auth token failed: client is offline or unavailable' },
+      { code: 'invalid-argument', message: 'deadline-exceeded timeout parameter invalid' },
+      { code: 'failed-precondition', message: 'unavailable index precondition' },
+      { code: 'not-found', message: 'document unavailable' },
+      { code: 'aborted', message: 'transaction timeout unavailable' },
+      { code: 'cancelled', message: 'operation cancelled after timeout unavailable' },
+      { code: 'resource-exhausted', message: 'Quota exceeded timeout while reaching backend' },
+      { code: 'internal', message: 'internal error unavailable timeout' },
+    ];
+    for (const c of cases) {
+      const err = Object.assign(new Error(c.message), { code: c.code });
+      assert.equal(
+        isAuthTokenNetworkError(err),
+        false,
+        `code=${c.code} must never be classified as auth-token network error`
+      );
+      assert.equal(
+        defaultIsOfflineConnectionError(err),
+        false,
+        `code=${c.code} must never be classified as offline`
+      );
+    }
+
+    // Genuine auth/network-request-failed and wrapped auth error still classify as offline auth errors
+    const authNetErr = Object.assign(new Error('Network error'), {
+      code: 'auth/network-request-failed',
+    });
+    assert.equal(isAuthTokenNetworkError(authNetErr), true);
+    assert.equal(defaultIsOfflineConnectionError(authNetErr), true);
+  });
+
+  await test('18. Exact [code=unavailable]: The operation could not be completed fails probe/retries boundedly and recovers cleanly to online', async () => {
+    let probeShouldFail = true;
+    const h = createHarness({
+      online: true,
+      reconnectCooldownMs: 0,
+      probeImpl: async () => {
+        if (probeShouldFail) {
+          throw Object.assign(new Error('The operation could not be completed'), {
+            code: 'unavailable',
+          });
+        }
+      },
+    });
+
+    // Exercise probeImpl on initial failing probe -> enters offline with preserved [code=unavailable]
+    assert.equal(await h.controller.probe(), false);
+    assert.equal(h.stats().probeCalls, 2, 'Initial probe + single bounded probe retry');
+    assert.equal(h.controller.getSnapshot().status, 'offline');
+    assert.match(h.controller.getSnapshot().lastError ?? '', /\[code=unavailable\]/);
+
+    // Subsequent probe succeeds once backend recovers -> transitions to online and clears lastError
+    probeShouldFail = false;
+    assert.equal(await h.controller.probe({ force: true }), true);
+    assert.equal(h.controller.getSnapshot().status, 'online');
+    assert.equal(h.controller.getSnapshot().lastError, null);
+
+    // Retry path also bounds attempts (initial + 2 retries = 3) and recovers cleanly
+    let retryAttempts = 0;
+    await assert.rejects(
+      () =>
+        h.controller.retry(async () => {
+          retryAttempts++;
+          throw Object.assign(new Error('The operation could not be completed'), {
+            code: 'unavailable',
+          });
+        }),
+      /The operation could not be completed/
+    );
+    assert.equal(retryAttempts, 3, 'Expected initial try + 2 bounded retries');
+    assert.equal(h.controller.getSnapshot().status, 'offline');
+    assert.match(h.controller.getSnapshot().lastError ?? '', /\[code=unavailable\]/);
+
+    const recovered = await h.controller.retry(async () => {
+      retryAttempts++;
+      return 'ok';
+    });
+    assert.equal(recovered, 'ok');
+    assert.equal(retryAttempts, 4);
+    assert.equal(h.controller.getSnapshot().status, 'online');
+    assert.equal(h.controller.getSnapshot().lastError, null);
+    h.controller.dispose();
+  });
+
+  await test('19. ensureUserProfile uses single-flight across signals, skips fallback writes on offline errors, and AuthContext uses coordinated cancellation', () => {
+    const svcSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/firestoreService.ts'), 'utf8');
+
+    const ensureStart = svcSrc.indexOf('export async function ensureUserProfile');
+    const ensureEnd = svcSrc.indexOf('const ALLOWED_PROFILE_KEYS');
+    assert.ok(ensureStart !== -1 && ensureEnd > ensureStart, 'Could not locate ensureUserProfile');
+    const ensureBody = svcSrc.slice(ensureStart, ensureEnd);
+
+    assert.match(svcSrc, /createKeyedAbortableSingleFlight<StudentProfile>\(\)/);
+    assert.match(ensureBody, /runEnsureProfileSingleFlight\(/);
+    assert.match(ensureBody, /async \(sharedSignal\) =>/);
+    assert.match(ensureBody, /if \(sharedSignal\.aborted\)/);
+    assert.match(ensureBody, /catch \(createError\)/);
+    assert.match(ensureBody, /skipping fallback write until reconnected/);
+    assert.match(ensureBody, /isAuthTokenNetworkError\(createError\)/);
+    assert.match(ensureBody, /isTransientOfflineError\(createError\)/);
+
+    const transientFn = svcSrc.match(/function isTransientOfflineError\([\s\S]*?\n\}/)?.[0] ?? '';
+    assert.match(transientFn, /return isOfflineConnectionError\(error\);/);
+    assert.equal(transientFn.includes("includes('unavailable')"), false);
+
+    const adminStart = svcSrc.indexOf('export async function checkIsAdminAllowlisted');
+    assert.ok(adminStart !== -1, 'Could not locate checkIsAdminAllowlisted');
+    const adminBody = svcSrc.slice(adminStart, adminStart + 700);
+    assert.match(adminBody, /signal\?: AbortSignal/);
+    assert.match(adminBody, /retryOnTransientOffline\([\s\S]*?,\s*signal\)/);
+    assert.match(adminBody, /if \(signal\?\.aborted\)\s*\{\s*return false;\s*\}/);
+
+    const authSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/context/AuthContext.tsx'), 'utf8');
+    assert.match(authSrc, /createAuthCheckCoordinator\(\)/);
+    assert.match(authSrc, /coordinator\.cancelActive\(\)/);
+    assert.match(authSrc, /coordinator\.begin\(firebaseUser\.uid\)/);
+    assert.match(authSrc, /coordinator\.begin\(current\.uid\)/);
+    assert.match(authSrc, /check\.isCurrent\(auth\.currentUser\?\.uid \?\? null\)/);
+    assert.match(authSrc, /resolveServerVerifiedAdmin\(current,\s*check\.signal\)/);
+    assert.match(authSrc, /coordinator\.dispose\(\)/);
+  });
+
+  await test('20. createKeyedAbortableSingleFlight deduplicates concurrent calls with and without AbortSignals and preserves cancellation semantics', async () => {
+    const singleFlight = createKeyedAbortableSingleFlight<string>();
+
+    // Case A: Caller without signal + caller with signal share ONE execution; aborting caller B leaves caller A unaffected
+    const gateA = deferred<string>();
+    let runsA = 0;
+    let sharedSignalRefA: AbortSignal | undefined;
+    const acB = new AbortController();
+
+    const pNoSignal = singleFlight('uid-1', (sharedSignal) => {
+      runsA++;
+      sharedSignalRefA = sharedSignal;
+      return gateA.promise;
+    });
+    const pWithSignal = singleFlight(
+      'uid-1',
+      () => {
+        runsA++;
+        return gateA.promise;
+      },
+      acB.signal
+    );
+
+    // Abort caller B while caller A (no signal) is still waiting
+    acB.abort(new Error('caller B cancelled'));
+    await assert.rejects(() => pWithSignal, /caller B cancelled/);
+    assert.equal(runsA, 1, 'Concurrent calls with and without signal must share one task');
+    assert.equal(sharedSignalRefA?.aborted, false, 'Shared task must stay alive for non-aborted caller');
+
+    gateA.resolve('profile-uid-1');
+    assert.equal(await pNoSignal, 'profile-uid-1');
+
+    // Case B: Two concurrent callers BOTH with signals — aborting only the first keeps the shared task alive;
+    // aborting the last aborts sharedSignal and clears the map so a new call starts cleanly.
+    const gateB = deferred<string>();
+    let runsB = 0;
+    let sharedSignalB: AbortSignal | undefined;
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+
+    const p1 = singleFlight(
+      'uid-2',
+      (s) => {
+        runsB++;
+        sharedSignalB = s;
+        return gateB.promise;
+      },
+      ac1.signal
+    );
+    const p2 = singleFlight(
+      'uid-2',
+      () => {
+        runsB++;
+        return gateB.promise;
+      },
+      ac2.signal
+    );
+
+    ac1.abort(new Error('first cancelled'));
+    await assert.rejects(() => p1, /first cancelled/);
+    assert.equal(sharedSignalB?.aborted, false);
+
+    ac2.abort(new Error('last cancelled'));
+    await assert.rejects(() => p2, /last cancelled/);
+    assert.equal(sharedSignalB?.aborted, true, 'Aborting final waiter must abort sharedSignal');
+    assert.equal(runsB, 1);
+
+    // Case C: Pre-aborted signal rejects without invoking task; new call after cancel runs fresh
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already aborted'));
+    await assert.rejects(
+      () =>
+        singleFlight(
+          'uid-2',
+          async () => {
+            runsB++;
+            return 'never';
+          },
+          preAborted.signal
+        ),
+      /already aborted/
+    );
+    assert.equal(runsB, 1);
+
+    const fresh = await singleFlight('uid-2', async () => {
+      runsB++;
+      return 'fresh-profile';
+    });
+    assert.equal(fresh, 'fresh-profile');
+    assert.equal(runsB, 2);
+
+    // Case D: Different keys run independently
+    const [uA, uB] = await Promise.all([
+      singleFlight('uid-A', async () => 'A'),
+      singleFlight('uid-B', async () => 'B'),
+    ]);
+    assert.equal(uA, 'A');
+    assert.equal(uB, 'B');
+  });
+
+  await test('21. createAuthCheckCoordinator cancels and rejects stale results across refreshes, account switches, sign-out, and unmount', () => {
+    const coord = createAuthCheckCoordinator();
+
+    // Overlapping refresh supersedes previous check for same UID
+    const check1 = coord.begin('user-1');
+    assert.equal(check1.isCurrent('user-1'), true);
+    const check2 = coord.begin('user-1');
+    assert.equal(check1.signal.aborted, true);
+    assert.equal(check1.isCurrent('user-1'), false);
+    assert.equal(check2.isCurrent('user-1'), true);
+
+    // Account switch invalidates previous UID even if not aborted manually
+    assert.equal(check2.isCurrent('user-2'), false);
+
+    // Sign-out cancels active check
+    coord.cancelActive();
+    assert.equal(check2.signal.aborted, true);
+    assert.equal(check2.isCurrent('user-1'), false);
+    assert.equal(check2.isCurrent(null), false);
+
+    // Unmount (dispose) cancels active check and prevents any future check from becoming current
+    const check3 = coord.begin('user-2');
+    assert.equal(check3.isCurrent('user-2'), true);
+    coord.dispose();
+    assert.equal(check3.signal.aborted, true);
+    assert.equal(check3.isCurrent('user-2'), false);
+
+    const afterDispose = coord.begin('user-2');
+    assert.equal(afterDispose.signal.aborted, true);
+    assert.equal(afterDispose.isCurrent('user-2'), false);
   });
 
   console.log(`\nALL ${passed} FIRESTORE CONNECTION REGRESSION TESTS PASSED.`);

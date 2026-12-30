@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -18,6 +19,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { auth, googleProvider, testConnection } from '../lib/firebase';
+import { createAuthCheckCoordinator } from '../lib/firestoreConnection';
 import { checkIsAdminAllowlisted, ensureUserProfile } from '../lib/firestoreService';
 
 interface AuthContextValue {
@@ -42,17 +44,21 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-async function resolveServerVerifiedAdmin(firebaseUser: User | null): Promise<boolean> {
-  if (!firebaseUser) return false;
+async function resolveServerVerifiedAdmin(
+  firebaseUser: User | null,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!firebaseUser || signal?.aborted) return false;
   try {
     const tokenResult = await firebaseUser.getIdTokenResult();
+    if (signal?.aborted) return false;
     if (tokenResult.claims?.admin === true) {
       return true;
     }
     if (!firebaseUser.emailVerified) {
       return false;
     }
-    return await checkIsAdminAllowlisted(firebaseUser.uid);
+    return await checkIsAdminAllowlisted(firebaseUser.uid, signal);
   } catch {
     return false;
   }
@@ -65,10 +71,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [adminChecked, setAdminChecked] = useState(false);
   const [authReady, setAuthReady] = useState(false);
 
+  const coordinatorRef = useRef<ReturnType<typeof createAuthCheckCoordinator> | null>(null);
+
   useEffect(() => {
-    let active = true;
+    const coordinator = createAuthCheckCoordinator();
+    coordinatorRef.current = coordinator;
     let initialProbeStarted = false;
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      coordinator.cancelActive();
       setUser(firebaseUser);
       setEmailVerified(Boolean(firebaseUser?.emailVerified));
       setAuthReady(true);
@@ -90,8 +100,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       setAdminChecked(false);
-      void resolveServerVerifiedAdmin(firebaseUser).then((verifiedAdmin) => {
-        if (active && auth.currentUser?.uid === firebaseUser.uid) {
+      const check = coordinator.begin(firebaseUser.uid);
+      void resolveServerVerifiedAdmin(firebaseUser, check.signal).then((verifiedAdmin) => {
+        if (check.isCurrent(auth.currentUser?.uid ?? null)) {
           setIsAdmin(verifiedAdmin);
           setAdminChecked(true);
         }
@@ -99,27 +110,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     return () => {
-      active = false;
+      coordinator.dispose();
+      if (coordinatorRef.current === coordinator) {
+        coordinatorRef.current = null;
+      }
       unsubscribe();
     };
   }, []);
 
   const refreshAdminStatus = useCallback(async (): Promise<boolean> => {
     const current = auth.currentUser;
-    if (!current) {
-      setIsAdmin(false);
-      setAdminChecked(true);
+    const coordinator = coordinatorRef.current;
+    if (!current || !coordinator) {
+      if (!current) {
+        coordinator?.cancelActive();
+        setIsAdmin(false);
+        setAdminChecked(true);
+      }
       return false;
     }
+    const check = coordinator.begin(current.uid);
     try {
       await current.reload();
+      if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
       await current.getIdToken(true);
+      if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
       setEmailVerified(Boolean(current.emailVerified));
       setUser(current);
     } catch {
+      if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
       // Continue with current session token if reload temporarily fails
     }
-    const nextAdmin = await resolveServerVerifiedAdmin(auth.currentUser);
+    const nextAdmin = await resolveServerVerifiedAdmin(current, check.signal);
+    if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
     setIsAdmin(nextAdmin);
     setAdminChecked(true);
     return nextAdmin;
@@ -170,16 +193,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const refreshUser = async (): Promise<boolean> => {
-    if (!auth.currentUser) return false;
-    await auth.currentUser.reload();
-    const verified = Boolean(auth.currentUser.emailVerified);
+    const current = auth.currentUser;
+    const coordinator = coordinatorRef.current;
+    if (!current || !coordinator) return false;
+    const check = coordinator.begin(current.uid);
+    await current.reload();
+    if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
+    const verified = Boolean(current.emailVerified);
     if (verified) {
       // Force-refresh ID token so Firestore/Auth sees email_verified: true immediately
-      await auth.currentUser.getIdToken(true);
+      await current.getIdToken(true);
+      if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
     }
     setEmailVerified(verified);
-    setUser(auth.currentUser);
-    const nextAdmin = await resolveServerVerifiedAdmin(auth.currentUser);
+    setUser(current);
+    const nextAdmin = await resolveServerVerifiedAdmin(current, check.signal);
+    if (!check.isCurrent(auth.currentUser?.uid ?? null)) return false;
     setIsAdmin(nextAdmin);
     setAdminChecked(true);
     return verified;

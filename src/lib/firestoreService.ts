@@ -23,6 +23,7 @@ import {
   OperationType,
   retryFirestoreOperation,
 } from './firebase';
+import { createKeyedAbortableSingleFlight } from './firestoreConnection';
 import {
   createEmptyProfile,
   DEGREE_STREAMS,
@@ -34,6 +35,7 @@ import { BLUEPRINT_CONSTRAINTS, sanitizeProfileForFirestore } from '../utils/val
 import {
   appendVerificationHistory,
   buildHistoryEntry,
+  isVerifiedPublishedJob,
   sanitizeJobForFirestore,
   sanitizeSafeUrl,
 } from '../utils/jobValidation';
@@ -252,12 +254,10 @@ export async function createUserProfile(
   }
 }
 
-const inFlightEnsureProfile = new Map<string, Promise<StudentProfile>>();
+const runEnsureProfileSingleFlight = createKeyedAbortableSingleFlight<StudentProfile>();
 
 function isTransientOfflineError(error: unknown): boolean {
-  if (isOfflineConnectionError(error)) return true;
-  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return msg.includes('unavailable');
+  return isOfflineConnectionError(error);
 }
 
 async function retryOnTransientOffline<T>(
@@ -273,112 +273,145 @@ export async function ensureUserProfile(
   fallbackEmail: string,
   signal?: AbortSignal
 ): Promise<StudentProfile> {
-  const existingPromise = inFlightEnsureProfile.get(uid);
-  if (existingPromise) return existingPromise;
+  return runEnsureProfileSingleFlight(
+    uid,
+    async (sharedSignal) => {
+      const path = `users/${uid}`;
+      const ref = doc(db, 'users', uid);
 
-  const task = (async () => {
-    const path = `users/${uid}`;
-    const ref = doc(db, 'users', uid);
-
-    // Step 1: Read first so existing profiles never trigger an unnecessary create/write check.
-    // Retry via the shared epoch-guarded controller (bounded, paused offline/hidden, cancellable).
-    try {
-      const existingSnap = await retryOnTransientOffline(() => getDoc(ref), signal);
-      if (existingSnap.exists()) {
-        return parseUserProfileData(existingSnap.data());
-      }
-    } catch (readError) {
-      inFlightEnsureProfile.delete(uid);
-      if (signal?.aborted) {
-        throw readError;
-      }
-      if (isAuthTokenNetworkError(readError)) {
-        const readCode = extractFirebaseErrorCode(readError) ?? 'auth/network-request-failed';
-        console.warn(
-          `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
-        );
-        throw Object.assign(
-          new Error(
-            `Fetching auth token failed during GET ${path} (code=${readCode}, auth/network-request-failed).`
-          ),
-          { code: readCode }
-        );
-      }
-      if (isTransientOfflineError(readError)) {
-        const readCode = extractFirebaseErrorCode(readError) ?? 'unavailable';
-        const rawMsg =
-          readError instanceof Error ? readError.message : String(readError ?? '');
-        console.warn(
-          `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
-        );
-        throw Object.assign(
-          new Error(
-            `Could not reach Cloud Firestore during GET ${path} [code=${readCode}]: ${rawMsg || 'The operation could not be completed'}`
-          ),
-          { code: readCode }
-        );
-      }
-      handleFirestoreError(readError, OperationType.GET, path);
-    }
-
-    // Step 2: Create directly with setDoc (guarded by allow create + inFlightEnsureProfile map)
-    const initial = createEmptyProfile(fallbackName, fallbackEmail);
-    const clean = sanitizeProfileForFirestore(initial, uid);
-    try {
-      await setDoc(ref, {
-        ...clean,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return initial;
-    } catch (createError) {
-      // Fallback read in case another tab/window created the document concurrently
+      // Step 1: Read first so existing profiles never trigger an unnecessary create/write check.
+      // Retry via the shared epoch-guarded controller (bounded, paused offline/hidden, cancellable
+      // only when every concurrent waiter for this UID has aborted).
       try {
-        const retrySnap = await getDoc(ref);
-        if (retrySnap.exists()) {
-          return parseUserProfileData(retrySnap.data());
+        const existingSnap = await retryOnTransientOffline(() => getDoc(ref), sharedSignal);
+        if (existingSnap.exists()) {
+          return parseUserProfileData(existingSnap.data());
         }
-      } catch {
-        // Continue to minimal fallback below
+      } catch (readError) {
+        if (sharedSignal.aborted) {
+          throw readError;
+        }
+        if (isAuthTokenNetworkError(readError)) {
+          const readCode = extractFirebaseErrorCode(readError) ?? 'auth/network-request-failed';
+          console.warn(
+            `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
+          );
+          throw Object.assign(
+            new Error(
+              `Fetching auth token failed during GET ${path} (code=${readCode}, auth/network-request-failed).`
+            ),
+            { code: readCode }
+          );
+        }
+        if (isTransientOfflineError(readError)) {
+          const readCode = extractFirebaseErrorCode(readError) ?? 'unavailable';
+          const rawMsg =
+            readError instanceof Error ? readError.message : String(readError ?? '');
+          console.warn(
+            `${formatSafeFirestoreDiagnostic(`GET ${path}`, readError)}; user can retry sync once connected.`
+          );
+          throw Object.assign(
+            new Error(
+              `Could not reach Cloud Firestore during GET ${path} [code=${readCode}]: ${rawMsg || 'The operation could not be completed'}`
+            ),
+            { code: readCode }
+          );
+        }
+        handleFirestoreError(readError, OperationType.GET, path);
       }
 
-      // Fallback: attempt core required fields only (all optional fields default safely on read)
+      if (sharedSignal.aborted) {
+        throw sharedSignal.reason instanceof Error
+          ? sharedSignal.reason
+          : new Error('Operation cancelled.');
+      }
+
+      // Step 2: Create directly with setDoc (deduplicated across concurrent callers via single-flight)
+      const initial = createEmptyProfile(fallbackName, fallbackEmail);
+      const clean = sanitizeProfileForFirestore(initial, uid);
       try {
         await setDoc(ref, {
-          ownerId: uid,
-          fullName: clean.fullName,
-          email: clean.email,
+          ...clean,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        const createCode =
-          createError && typeof createError === 'object' && 'code' in createError
-            ? String((createError as { code: unknown }).code)
-            : 'unknown';
-        console.warn(
-          `Full profile create was rejected (${createCode}); initialized profile with core fields only.`
-        );
         return initial;
-      } catch (minimalError) {
-        const rawMsg =
-          minimalError instanceof Error ? minimalError.message : String(minimalError);
-        const code =
-          minimalError && typeof minimalError === 'object' && 'code' in minimalError
-            ? String((minimalError as { code: unknown }).code)
-            : 'unknown';
-        handleFirestoreError(
-          new Error(`[minimal_create_failed:${code}] ${rawMsg}`),
-          OperationType.CREATE,
-          path
-        );
-      }
-    } finally {
-      inFlightEnsureProfile.delete(uid);
-    }
-  })();
+      } catch (createError) {
+        if (sharedSignal.aborted) {
+          throw createError;
+        }
+        if (isAuthTokenNetworkError(createError)) {
+          const createCode = extractFirebaseErrorCode(createError) ?? 'auth/network-request-failed';
+          console.warn(
+            `${formatSafeFirestoreDiagnostic(`CREATE ${path}`, createError)}; skipping fallback write until reconnected.`
+          );
+          throw Object.assign(
+            new Error(
+              `Fetching auth token failed during CREATE ${path} (code=${createCode}, auth/network-request-failed).`
+            ),
+            { code: createCode }
+          );
+        }
+        if (isTransientOfflineError(createError)) {
+          const createCode = extractFirebaseErrorCode(createError) ?? 'unavailable';
+          const rawMsg =
+            createError instanceof Error ? createError.message : String(createError ?? '');
+          console.warn(
+            `${formatSafeFirestoreDiagnostic(`CREATE ${path}`, createError)}; skipping fallback write until reconnected.`
+          );
+          throw Object.assign(
+            new Error(
+              `Could not reach Cloud Firestore during CREATE ${path} [code=${createCode}]: ${rawMsg || 'The operation could not be completed'}`
+            ),
+            { code: createCode }
+          );
+        }
 
-  inFlightEnsureProfile.set(uid, task);
-  return task;
+        // Fallback read in case another tab/window created the document concurrently
+        // (avoids immutable createdAt permission-denied errors on duplicate create).
+        try {
+          const retrySnap = await getDoc(ref);
+          if (retrySnap.exists()) {
+            return parseUserProfileData(retrySnap.data());
+          }
+        } catch {
+          // Continue to minimal fallback below
+        }
+
+        // Fallback: attempt core required fields only (all optional fields default safely on read)
+        try {
+          await setDoc(ref, {
+            ownerId: uid,
+            fullName: clean.fullName,
+            email: clean.email,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          const createCode =
+            createError && typeof createError === 'object' && 'code' in createError
+              ? String((createError as { code: unknown }).code)
+              : 'unknown';
+          console.warn(
+            `Full profile create was rejected (${createCode}); initialized profile with core fields only.`
+          );
+          return initial;
+        } catch (minimalError) {
+          const rawMsg =
+            minimalError instanceof Error ? minimalError.message : String(minimalError);
+          const code =
+            minimalError && typeof minimalError === 'object' && 'code' in minimalError
+              ? String((minimalError as { code: unknown }).code)
+              : 'unknown';
+          handleFirestoreError(
+            new Error(`[minimal_create_failed:${code}] ${rawMsg}`),
+            OperationType.CREATE,
+            path
+          );
+        }
+      }
+    },
+    signal
+  );
 }
 
 const ALLOWED_PROFILE_KEYS = new Set<string>([
@@ -972,12 +1005,18 @@ function parseJobRecord(id: string, raw: Record<string, unknown>): JobNotificati
  * Checks whether the signed-in user has an active record in `/admins/{uid}`.
  * Rules guarantee users can only read their own allowlist doc and never write to it.
  */
-export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
+export async function checkIsAdminAllowlisted(
+  uid: string,
+  signal?: AbortSignal
+): Promise<boolean> {
   try {
-    const snap = await retryOnTransientOffline(() => getDoc(doc(db, 'admins', uid)));
+    const snap = await retryOnTransientOffline(() => getDoc(doc(db, 'admins', uid)), signal);
     if (!snap.exists()) return false;
     return snap.data()?.active === true;
   } catch (error) {
+    if (signal?.aborted) {
+      return false;
+    }
     if (isOfflineConnectionError(error) || isAuthTokenNetworkError(error)) {
       console.warn(
         `${formatSafeFirestoreDiagnostic(`GET admins/${uid}`, error)}; failing closed for admin check.`
@@ -994,7 +1033,7 @@ export async function checkIsAdminAllowlisted(uid: string): Promise<boolean> {
  *
  * Uses the single-field `where('isPublished', '==', true)` query to match Firestore Security
  * Rules without requiring a composite index, then filters strictly to
- * `isPublished === true && verificationStatus === 'Verified Official Notification'`.
+ * `isVerifiedPublishedJob(parsed)` (published + Verified Official Notification + official evidence).
  */
 export async function fetchPublishedJobs(signal?: AbortSignal): Promise<JobNotification[]> {
   const path = 'jobs';
@@ -1011,7 +1050,8 @@ export async function fetchPublishedJobs(signal?: AbortSignal): Promise<JobNotif
       if (
         parsed &&
         parsed.isPublished === true &&
-        parsed.verificationStatus === 'Verified Official Notification'
+        parsed.verificationStatus === 'Verified Official Notification' &&
+        isVerifiedPublishedJob(parsed)
       ) {
         list.push(parsed);
       }

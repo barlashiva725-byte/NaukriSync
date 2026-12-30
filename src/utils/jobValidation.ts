@@ -605,24 +605,54 @@ export function isJobActive(job: JobNotification, now?: Date): boolean {
 }
 
 /**
+ * Returns true only when a record carries valid official-source evidence matching
+ * the current active `firestore.rules` (lines 380–385) and `server/scanner/verifier.ts`:
+ * non-empty safe `http(s)` `officialUrl` and `officialPdfUrl` plus ISO `lastVerifiedDate`.
+ *
+ * Current policy note:
+ * - Requiring non-empty `officialPdfUrl` keeps genuine official HTML-only notices
+ *   (where `feedParser.ts` leaves `officialPdfUrl === ''`) unpublished / `Pending Verification`
+ *   under the current rules rather than weakening `firestore.rules` unilaterally.
+ * - Coordinated future policy for HTML-only official notices (must be applied together
+ *   across `firestore.rules`, `validateJobForm()`, `server/scanner/verifier.ts`, and this
+ *   helper): retain `isPublished === true`, `verificationStatus === 'Verified Official Notification'`,
+ *   ISO `lastVerifiedDate`, and non-empty `verifiedByUid`; require `officialUrl` to be a
+ *   specific notice URL on an allowlisted official domain (not a bare homepage); and require
+ *   `officialPdfUrl` (scheme + official-domain validated) whenever a PDF exists rather than
+ *   forcing a synthetic PDF URL for HTML-only notices.
+ */
+export function hasOfficialVerificationEvidence(
+  job: Pick<JobNotification, 'officialUrl' | 'officialPdfUrl' | 'lastVerifiedDate'>
+): boolean {
+  return (
+    isSafeHttpUrl(job.officialUrl) &&
+    isSafeHttpUrl(job.officialPdfUrl) &&
+    ISO_DATE_PATTERN.test(job.lastVerifiedDate)
+  );
+}
+
+/**
  * Returns true ONLY for genuinely verified, active official notifications.
- * Excludes Sample / Demo Data, Pending Verification, Expired, Cancelled, and past deadlines.
+ * Excludes Sample / Demo Data, Pending Verification, Expired, Cancelled,
+ * missing official evidence, and past deadlines.
  */
 export function isVerifiedActiveJob(job: JobNotification, now?: Date): boolean {
   return (
     job.verificationStatus === 'Verified Official Notification' &&
+    hasOfficialVerificationEvidence(job) &&
     isJobActive(job, now)
   );
 }
 
 /**
- * Returns true only when a record is both published and tagged as a
- * Verified Official Notification (excludes Sample / Demo, Pending, Expired, Cancelled, and drafts).
+ * Returns true only when a record is published, tagged as a Verified Official Notification,
+ * and backed by official-source evidence (excludes Sample / Demo, Pending, Expired, Cancelled, and drafts).
  */
 export function isVerifiedPublishedJob(job: JobNotification): boolean {
   return (
     job.isPublished === true &&
-    job.verificationStatus === 'Verified Official Notification'
+    job.verificationStatus === 'Verified Official Notification' &&
+    hasOfficialVerificationEvidence(job)
   );
 }
 

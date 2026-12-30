@@ -94,10 +94,27 @@ export function isAlreadyInitializedFirestoreError(error: unknown): boolean {
   ) || /firestore has already been (started|initialized)/i.test(message);
 }
 
+const NON_OFFLINE_FIRESTORE_CODES = new Set([
+  'permission-denied',
+  'unauthenticated',
+  'invalid-argument',
+  'failed-precondition',
+  'not-found',
+  'already-exists',
+  'out-of-range',
+  'unimplemented',
+  'data-loss',
+  'aborted',
+  'cancelled',
+  'resource-exhausted',
+  'internal',
+]);
+
 export function isAuthTokenNetworkError(error: unknown): boolean {
+  const code = extractFirebaseErrorCode(error) ?? '';
+  if (code && NON_OFFLINE_FIRESTORE_CODES.has(code)) return false;
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
-  const code = extractFirebaseErrorCode(error) ?? '';
   return (
     code === 'auth/network-request-failed' ||
     message.includes('auth/network-request-failed') ||
@@ -107,10 +124,11 @@ export function isAuthTokenNetworkError(error: unknown): boolean {
 }
 
 export function defaultIsOfflineConnectionError(error: unknown): boolean {
+  const code = extractFirebaseErrorCode(error) ?? '';
+  if (code && NON_OFFLINE_FIRESTORE_CODES.has(code)) return false;
   if (isAuthTokenNetworkError(error)) return true;
   const message =
     error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
-  const code = extractFirebaseErrorCode(error) ?? '';
   return (
     code === 'unavailable' ||
     code === 'deadline-exceeded' ||
@@ -119,6 +137,172 @@ export function defaultIsOfflineConnectionError(error: unknown): boolean {
     message.includes('could not reach cloud firestore') ||
     message.includes('timeout')
   );
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Operation cancelled.');
+}
+
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onCallerAbort: () => void
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(toAbortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      onCallerAbort();
+      reject(toAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Deduplicates concurrent keyed async operations across callers whether or not
+ * they supply an AbortSignal. Individual caller aborts reject only that caller;
+ * the underlying shared operation is aborted only when every active waiter has aborted.
+ */
+export function createKeyedAbortableSingleFlight<T>() {
+  interface InFlightEntry {
+    promise: Promise<T>;
+    controller: AbortController;
+    activeWaiters: number;
+  }
+  const inFlight = new Map<string, InFlightEntry>();
+
+  return (
+    key: string,
+    task: (sharedSignal: AbortSignal) => Promise<T>,
+    callerSignal?: AbortSignal
+  ): Promise<T> => {
+    if (callerSignal?.aborted) {
+      return Promise.reject(toAbortError(callerSignal));
+    }
+
+    let entry = inFlight.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const created: InFlightEntry = {
+        promise: undefined as unknown as Promise<T>,
+        controller,
+        activeWaiters: 0,
+      };
+      created.promise = Promise.resolve()
+        .then(() => task(controller.signal))
+        .finally(() => {
+          if (inFlight.get(key) === created) {
+            inFlight.delete(key);
+          }
+        });
+      inFlight.set(key, created);
+      entry = created;
+    }
+
+    const activeEntry = entry;
+    activeEntry.activeWaiters += 1;
+
+    const releaseWaiter = (didAbort: boolean) => {
+      activeEntry.activeWaiters = Math.max(0, activeEntry.activeWaiters - 1);
+      if (didAbort && activeEntry.activeWaiters === 0) {
+        if (inFlight.get(key) === activeEntry) {
+          inFlight.delete(key);
+        }
+        activeEntry.controller.abort();
+      }
+    };
+
+    if (!callerSignal) {
+      return activeEntry.promise.finally(() => {
+        releaseWaiter(false);
+      });
+    }
+
+    let callerAborted = false;
+    return awaitWithAbort(activeEntry.promise, callerSignal, () => {
+      callerAborted = true;
+      releaseWaiter(true);
+    }).finally(() => {
+      if (!callerAborted) {
+        releaseWaiter(false);
+      }
+    });
+  };
+}
+
+export interface AuthCheckHandle {
+  signal: AbortSignal;
+  isCurrent: (currentUid: string | null) => boolean;
+  cancel: () => void;
+}
+
+/**
+ * Coordinates overlapping auth/admin checks so sign-out, account switches,
+ * newer refreshes, or unmount invalidate and abort all prior in-flight checks.
+ */
+export function createAuthCheckCoordinator() {
+  let seq = 0;
+  let disposed = false;
+  let activeController: AbortController | null = null;
+
+  const cancelActive = () => {
+    seq += 1;
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+  };
+
+  const begin = (expectedUid: string | null): AuthCheckHandle => {
+    cancelActive();
+    const mySeq = seq;
+    const controller = new AbortController();
+    activeController = controller;
+    if (disposed) {
+      controller.abort();
+    }
+    return {
+      signal: controller.signal,
+      isCurrent: (currentUid: string | null) =>
+        !disposed &&
+        !controller.signal.aborted &&
+        seq === mySeq &&
+        currentUid === expectedUid,
+      cancel: () => {
+        if (seq === mySeq) {
+          cancelActive();
+        } else {
+          controller.abort();
+        }
+      },
+    };
+  };
+
+  const dispose = () => {
+    disposed = true;
+    cancelActive();
+  };
+
+  return { begin, cancelActive, dispose };
 }
 
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
