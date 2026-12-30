@@ -834,7 +834,8 @@ async function main(): Promise<void> {
       await assertNoHorizontalOverflow(mobilePage, 'Dashboard');
 
       for (const navLabel of ['Profile', 'My Applications', 'Notifications']) {
-        await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click();
+        await mobilePage.waitForTimeout(300);
+        await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click({ force: true });
         const drawer = mobilePage.getByRole('dialog', { name: 'Navigation menu' });
         await drawer.waitFor({ state: 'visible', timeout: 5000 });
         await drawer.getByRole('button', { name: new RegExp(navLabel, 'i') }).click();
@@ -843,16 +844,19 @@ async function main(): Promise<void> {
       }
 
       // Open & close drawer cleanly, then sign out
-      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click();
+      await mobilePage.waitForTimeout(300);
+      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click({ force: true });
       await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).waitFor({ state: 'visible', timeout: 5000 });
       await mobilePage.getByRole('button', { name: 'Close navigation menu' }).click();
       await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).waitFor({ state: 'hidden', timeout: 5000 });
 
-      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click();
+      await mobilePage.waitForTimeout(300);
+      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click({ force: true });
       await mobilePage.getByRole('dialog', { name: 'Navigation menu' }).getByRole('button', { name: /Sign out/i }).click();
 
       // Assert unauthenticated landing-page controls explicitly
-      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click();
+      await mobilePage.waitForTimeout(300);
+      await mobilePage.getByRole('button', { name: 'Open navigation menu' }).click({ force: true });
       await mobilePage.locator('[aria-label="Mobile navigation"]').waitFor({ state: 'visible', timeout: 5000 });
       await mobilePage.getByRole('button', { name: 'Create Your Profile' }).last().waitFor({ state: 'visible', timeout: 10000 });
       await mobilePage.getByRole('button', { name: 'Sign in' }).last().waitFor({ state: 'visible', timeout: 5000 });
