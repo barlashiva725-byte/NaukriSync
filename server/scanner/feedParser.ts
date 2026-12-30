@@ -18,9 +18,13 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+    })
     .replace(/&#(\d+);/g, (_, code) => {
       const n = Number(code);
-      return Number.isFinite(n) ? String.fromCharCode(n) : '';
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
     });
 }
 
@@ -48,20 +52,45 @@ function resolveSafeUrl(
   }
 }
 
+function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+function isPdfUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    return /\.pdf(?:$|\/)/i.test(new URL(rawUrl).pathname);
+  } catch {
+    return /\.pdf(?:\?|\/|$)/i.test(rawUrl);
+  }
+}
+
 function parseIsoDateLoose(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  const iso = /\b(\d{4}-\d{2}-\d{2})\b/.exec(trimmed);
-  if (iso) return iso[1];
+  const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/.exec(trimmed);
+  if (iso) {
+    const y = Number(iso[1]);
+    const m = Number(iso[2]);
+    const d = Number(iso[3]);
+    return isValidCalendarYmd(y, m, d) ? `${iso[1]}-${iso[2]}-${iso[3]}` : undefined;
+  }
 
   const dmy = /\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b/.exec(trimmed);
   if (dmy) {
-    const d = dmy[1].padStart(2, '0');
-    const m = dmy[2].padStart(2, '0');
-    const y = dmy[3];
-    if (Number(m) >= 1 && Number(m) <= 12 && Number(d) >= 1 && Number(d) <= 31) {
-      return `${y}-${m}-${d}`;
+    const d = Number(dmy[1]);
+    const m = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (isValidCalendarYmd(y, m, d)) {
+      return `${dmy[3]}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     }
+    return undefined;
   }
 
   const parsed = Date.parse(trimmed);
@@ -82,9 +111,10 @@ function extractPdfLinkFromText(
   baseUrl: string,
   allowedHostnames?: ReadonlySet<string>
 ): string {
-  const match = /(https?:\/\/[^\s"'<>]+\.pdf(?:\?[^\s"'<>]*)?)/i.exec(decodeHtmlEntities(text));
-  if (match) return resolveSafeUrl(match[1], baseUrl, allowedHostnames);
-  const hrefMatch = /href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i.exec(text);
+  const decoded = decodeHtmlEntities(text);
+  const absMatch = /(https?:\/\/[^\s"'<>]+\.pdf(?:\/[A-Za-z0-9_-]{8,})?(?:\?[^\s"'<>]*)?)/i.exec(decoded);
+  if (absMatch) return resolveSafeUrl(absMatch[1], baseUrl, allowedHostnames);
+  const hrefMatch = /href=["']([^"']+\.pdf(?:\/[A-Za-z0-9_-]{8,})?(?:\?[^"']*)?)["']/i.exec(decoded);
   if (hrefMatch) return resolveSafeUrl(hrefMatch[1], baseUrl, allowedHostnames);
   return '';
 }
@@ -122,10 +152,10 @@ export function parseRssOrAtomFeed(
       ? (/<(?:summary|content)[^>]*>([\s\S]*?)<\/(?:summary|content)>/i.exec(block)?.[1] ?? '')
       : (/<description[^>]*>([\s\S]*?)<\/description>/i.exec(block)?.[1] ?? '');
 
-    const pdfFromEnc = /<enclosure[^>]+url=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i.exec(block);
+    const pdfFromEnc = /<enclosure[^>]+url=["']([^"']+\.pdf(?:\/[A-Za-z0-9_-]{8,})?(?:\?[^"']*)?)["']/i.exec(block);
     const officialPdfUrl =
       (pdfFromEnc ? resolveSafeUrl(pdfFromEnc[1], baseUrl, allowedHostnames) : '') ||
-      (link.toLowerCase().includes('.pdf') ? link : '') ||
+      (isPdfUrl(link) ? link : '') ||
       extractPdfLinkFromText(descriptionRaw, baseUrl, allowedHostnames);
 
     const officialUrl = link || officialPdfUrl;

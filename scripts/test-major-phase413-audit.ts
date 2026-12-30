@@ -251,6 +251,7 @@ function makeBaseJob(overrides: Partial<JobNotification>): JobNotification {
     advtNumber: '',
     officialUrl: 'https://www.ibps.in/index.php/management-trainees-xvi/',
     officialPdfUrl: 'https://www.ibps.in/wp-content/uploads/Detailed-Notification_CRP-PO-XVI.pdf',
+    lastVerifiedDate: '2026-12-20',
     applicationStartDate: '2026-12-01',
     applicationEndDate: '2027-01-15',
     minAge: 20,

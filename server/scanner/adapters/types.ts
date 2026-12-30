@@ -87,8 +87,8 @@ export interface SourceAdapter {
   discover(source: ScanSourceRecord, ctx: AdapterExecutionContext): Promise<AdapterDiscoveryResult>;
 }
 
-const ERROR_TITLE_RE = /<title[^>]*>\s*(?:error|404|403|500|502|503|page not found|access denied|forbidden|bad request|unavailable)[^<]*<\/title>/i;
-const SOFT_ERROR_HEADING_RE = /<h[1-2][^>]*>\s*(?:(?:error\s*)?(?:404|403|500|502|503)\b|page\s+not\s+found|access\s+denied|service\s+unavailable|bad\s+gateway|internal\s+server\s+error)[^<]{0,60}<\/h[1-2]>/i;
+const ERROR_TITLE_RE = /<title[^>]*>\s*(?:error|404|403|500|502|503|504|page not found|access denied|forbidden|bad request|unavailable|scheduled maintenance|under maintenance|site maintenance)[^<]*<\/title>/i;
+const SOFT_ERROR_HEADING_RE = /<h[1-2][^>]*>\s*(?:(?:error\s*)?(?:404|403|500|502|503|504)\b|page\s+not\s+found|access\s+denied|service\s+(?:temporarily\s+)?unavailable|bad\s+gateway|gateway\s+timeout|internal\s+server\s+error|(?:site|portal)\s+under\s+maintenance|scheduled\s+maintenance)[^<]{0,60}<\/h[1-2]>/i;
 const SPA_ROOT_RE = /<app-root\b[^>]*>\s*<\/app-root>|<div\b[^>]*id=["'](?:root|app|__next)["'][^>]*>\s*<\/div>/i;
 const LEGIT_EMPTY_NOTICE_RE =
   /\b(?:no\s+(?:active|current|open|live|new|latest)\s+(?:recruitment|vacanc(?:y|ies)|notifications?|advertisements?|openings?|exams?|examinations?|jobs?)|no\s+vacanc(?:y|ies)\s+(?:available|at\s+this\s+time|currently)|currently\s+no\s+(?:active\s+)?(?:openings?|vacanc(?:y|ies)|recruitments?)|nothing\s+to\s+display)\b/i;

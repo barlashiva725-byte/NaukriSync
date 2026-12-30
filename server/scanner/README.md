@@ -92,9 +92,9 @@ This directory contains the storage-agnostic backend pipeline for discovering, v
 1. **Major Phase 4.11 – Source intelligence** (Complete.)
 2. **Major Phase 4.12 – Full source coverage** (Partially complete. — all 36 sources audited read-only, separate 22-candidate catalog, OCR adapter interface & evaluation, 10-state health model, and IBPS ambiguity hardening implemented; 6/36 remain Phase 4.11 eligible while restricted/unreachable/SPA sources remain conservatively fail-closed)
 3. **Major Phase 4.13 – Complete automated pipeline** (Complete. locally on offline fixtures + read-only live checks; no production Firestore writes or cloud deployment)
-4. **Major Phase 4.14 – Daily automation** (Not started.)
-5. **Major Phase 4.15 – Personalized notifications** (Not started.)
-6. **Major Phase 4.16 – Production readiness** (Not started.)
+4. **Major Phase 4.14 – Daily automation** (Implemented and mock-tested locally; cloud scheduler/deployment BLOCKED under Stage 4 Starter Tier IAM restrictions.)
+5. **Major Phase 4.15 – Personalized notifications** (Implemented and mock-tested locally; live FCM and rules activation NOT STARTED.)
+6. **Major Phase 4.16 – Production readiness** (Local readiness components implemented and mock-tested; production Blaze deployment, rules/index deployment, and Stage 5+ NOT STARTED.)
 
 ## Major Phase 4.13 — IBPS Adapter Hygiene & End-to-End Pipeline Audit
 

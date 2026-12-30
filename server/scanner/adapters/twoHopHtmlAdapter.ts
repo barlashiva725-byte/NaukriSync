@@ -51,7 +51,28 @@ function decodeSimpleEntities(input: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+    })
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number.parseInt(code, 10);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+    });
+}
+
+function normalizeUrlDedupKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = '';
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`.toLowerCase();
+  } catch {
+    return trimmed.split('#')[0].replace(/\/+$/, '').toLowerCase();
+  }
 }
 
 function stripSimpleHtml(html: string): string {
@@ -78,14 +99,16 @@ function extractPdfLinksFromHtml(
 ): ExtractedPdfLink[] {
   const found: ExtractedPdfLink[] = [];
   const seen = new Set<string>();
-  const anchorRe = /<a\b[^>]*href=["']([^"']+\.pdf(?:\?[^"']*)?)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  const anchorRe = /<a\b[^>]*href=["']([^"']+\.pdf(?:\/[A-Za-z0-9_-]{8,})?(?:\?[^"']*)?(?:#[^"']*)?)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
   while ((m = anchorRe.exec(html)) !== null) {
     const raw = decodeSimpleEntities(m[1]).trim();
     if (!raw || /^javascript:|^data:/i.test(raw)) continue;
     try {
-      const resolved = new URL(raw, baseUrl).toString();
-      const dedupKey = resolved.toLowerCase();
+      const parsed = new URL(raw, baseUrl);
+      parsed.hash = '';
+      const resolved = parsed.toString();
+      const dedupKey = normalizeUrlDedupKey(resolved);
       if (isAllowedOfficialUrl(resolved, allowedHostnames) && !seen.has(dedupKey)) {
         seen.add(dedupKey);
         found.push({
@@ -184,7 +207,7 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
 
       const resumeRank = new Map<string, number>();
       (ctx.resumeDeferredUrls ?? []).forEach((u, idx) => {
-        const k = u.trim().toLowerCase().replace(/\/+$/, '');
+        const k = normalizeUrlDedupKey(u);
         if (k && !resumeRank.has(k)) resumeRank.set(k, idx);
       });
       const orderedCandidates = (() => {
@@ -196,8 +219,8 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
           : candidates;
         if (resumeRank.size === 0) return base;
         return [...base].sort((a, b) => {
-          const aRank = resumeRank.get(a.officialUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER;
-          const bRank = resumeRank.get(b.officialUrl.trim().toLowerCase().replace(/\/+$/, '')) ?? Number.MAX_SAFE_INTEGER;
+          const aRank = resumeRank.get(normalizeUrlDedupKey(a.officialUrl)) ?? Number.MAX_SAFE_INTEGER;
+          const bRank = resumeRank.get(normalizeUrlDedupKey(b.officialUrl)) ?? Number.MAX_SAFE_INTEGER;
           return aRank - bRank;
         });
       })();
@@ -241,7 +264,7 @@ export function createTwoHopHtmlAdapter(config: TwoHopHtmlConfig): SourceAdapter
           continue;
         }
 
-        const normDetailKey = item.officialUrl.toLowerCase().replace(/\/+$/, '');
+        const normDetailKey = normalizeUrlDedupKey(item.officialUrl);
         if (attemptedDetailUrls.has(normDetailKey)) {
           continue;
         }

@@ -68,6 +68,19 @@ jobs:
       - name: Run offline scanner CLI regression test
         run: npx tsx scripts/test-scanner-cli.ts
 
+      - name: Run offline scanner regression test suite
+        run: |
+          npx tsx scripts/test-scanner-pipeline.ts
+          npx tsx scripts/test-phase48-e2e.ts
+          npx tsx scripts/test-major-phase413-audit.ts
+          npx tsx scripts/test-phase414-reconciliation.ts
+          npx tsx scripts/test-phase415-cycle-ordering.ts
+          npx tsx scripts/test-source-adapters.ts
+          npx tsx scripts/test-scanner-readiness-batch.ts
+          npx tsx scripts/test-adapter-robots-hardening.ts
+          npx tsx scripts/test-dashboard-verified-jobs.ts
+          npx tsx scripts/test-firestore-connection.ts
+
       - name: Run scanner CLI in forced offline dry-run mode
         env:
           INPUT_ONLY_AUTOMATABLE: ${{ inputs.only_automatable }}

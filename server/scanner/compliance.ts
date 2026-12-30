@@ -124,16 +124,17 @@ export interface RobotsRules {
  * Parses a robots.txt file selecting rules targeting `*` or `sarkaripath`.
  */
 export function parseRobotsTxt(robotsText: string): RobotsRules {
-  const disallow: string[] = [];
-  const allow: string[] = [];
-  let crawlDelayMs: number | null = null;
+  const wildcard: RobotsRules = { disallow: [], allow: [], crawlDelayMs: null };
+  const specific: RobotsRules = { disallow: [], allow: [], crawlDelayMs: null };
+  let sawSpecificGroup = false;
 
   const lines = robotsText.split(/\r?\n/);
   let currentAgents: string[] = [];
   let sawRuleInGroup = false;
 
-  const groupApplies = () =>
-    currentAgents.some((a) => a === '*' || a.includes('naukrisync') || a.includes('sarkaripath'));
+  const matchesSpecific = () =>
+    currentAgents.some((a) => a.includes('naukrisync') || a.includes('sarkaripath'));
+  const matchesWildcard = () => currentAgents.some((a) => a === '*');
 
   for (const rawLine of lines) {
     const line = rawLine.split('#')[0].trim();
@@ -153,21 +154,33 @@ export function parseRobotsTxt(robotsText: string): RobotsRules {
     }
 
     sawRuleInGroup = true;
-    if (!groupApplies()) continue;
+    const isSpecific = matchesSpecific();
+    const isWildcard = matchesWildcard();
+    if (!isSpecific && !isWildcard) continue;
+
+    const target = isSpecific ? specific : wildcard;
+    if (isSpecific) sawSpecificGroup = true;
 
     if (directive === 'disallow' && value) {
-      disallow.push(value);
+      target.disallow.push(value);
     } else if (directive === 'allow' && value) {
-      allow.push(value);
+      target.allow.push(value);
     } else if (directive === 'crawl-delay') {
       const seconds = Number(value);
       if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 60) {
-        crawlDelayMs = Math.round(seconds * 1000);
+        target.crawlDelayMs = Math.round(seconds * 1000);
       }
     }
   }
 
-  return { disallow, allow, crawlDelayMs };
+  if (sawSpecificGroup) {
+    return {
+      disallow: specific.disallow,
+      allow: specific.allow,
+      crawlDelayMs: specific.crawlDelayMs ?? wildcard.crawlDelayMs,
+    };
+  }
+  return wildcard;
 }
 
 function matchesRobotsPattern(pathAndQuery: string, pattern: string): boolean {

@@ -158,6 +158,7 @@ function makeVerifiedJob(overrides: Partial<JobNotification>): JobNotification {
     experienceRequiredYears: 0,
     officialUrl: 'https://www.isro.gov.in/ICRB_Recruitment2026.html',
     officialPdfUrl: 'https://www.isro.gov.in/media_isro/pdf/icrb_01_2026.pdf',
+    lastVerifiedDate: '2026-12-20',
     sourceId: 'src-isro',
     verificationStatus: 'Verified Official Notification',
     recruitmentStatus: 'Active',

@@ -141,6 +141,32 @@ export function verifyCandidateEvidence(
     };
   }
 
+  // Reject non-official / unapproved domains before cancellation or expiry early returns
+  // so spoofed URLs can never register as official cancellations or expired official records.
+  if (!isAllowedOfficialUrl(candidate.officialUrl, allowedHostnames) || candidate.officialUrl.length > 500) {
+    return {
+      verificationStatus: 'Pending Verification',
+      decisionStatus: 'Rejected',
+      isPublished: false,
+      reasons: ['Official source URL is not on an approved official domain (or exceeds 500 chars).'],
+      contradictions,
+      organizationConsistent: true,
+    };
+  }
+  if (
+    candidate.officialPdfUrl &&
+    (!isAllowedOfficialUrl(candidate.officialPdfUrl, allowedHostnames) || candidate.officialPdfUrl.length > 500)
+  ) {
+    return {
+      verificationStatus: 'Pending Verification',
+      decisionStatus: 'Rejected',
+      isPublished: false,
+      reasons: ['Non-approved official notification PDF evidence URL.'],
+      contradictions,
+      organizationConsistent: true,
+    };
+  }
+
   if (candidate.noticeKind === 'cancellation') {
     return {
       verificationStatus: 'Cancelled',
@@ -725,16 +751,45 @@ export function reconcileCandidateWithExisting(
     // Handle deadline extension / revision with real calendar-date validation.
     const newEndDate =
       candidate.amendmentDetails?.revisedApplicationEndDate || candidate.extractedJob?.applicationEndDate;
+    const isValidNewEndDate = Boolean(newEndDate && isValidIsoCalendarDate(newEndDate));
     const startDateValid =
       !existing.applicationStartDate ||
       !isValidIsoCalendarDate(existing.applicationStartDate) ||
       !newEndDate ||
       newEndDate >= existing.applicationStartDate;
     const hasExplicitRevisedDeadline = Boolean(candidate.amendmentDetails?.revisedApplicationEndDate);
+    if ((candidate.noticeKind === 'deadline_extension' || hasExplicitRevisedDeadline) && newEndDate) {
+      if (!isValidNewEndDate) {
+        const msg = `Invalid revised closing calendar date (${newEndDate}); existing deadline (${existing.applicationEndDate || 'unset'}) preserved for manual review.`;
+        return {
+          action: 'corrigendum_update',
+          matchedJobId: existing.id,
+          linkStatus: parentMatch.linkStatus,
+          conflicts: [msg],
+          reason: msg,
+          updatedFields: {
+            verificationNotes: `Invalid corrigendum deadline flagged for review (${newEndDate}): ${candidate.title} (${candidate.officialUrl})`,
+          },
+        };
+      }
+      if (!startDateValid) {
+        const msg = `Revised closing date (${newEndDate}) precedes parent application start date (${existing.applicationStartDate}); existing deadline preserved for manual review.`;
+        return {
+          action: 'corrigendum_update',
+          matchedJobId: existing.id,
+          linkStatus: parentMatch.linkStatus,
+          conflicts: [msg],
+          reason: msg,
+          updatedFields: {
+            verificationNotes: `Contradictory corrigendum deadline flagged for review (${newEndDate} < ${existing.applicationStartDate}): ${candidate.title} (${candidate.officialUrl})`,
+          },
+        };
+      }
+    }
     if (
       (candidate.noticeKind === 'deadline_extension' || (candidate.isCorrigendum && hasExplicitRevisedDeadline)) &&
       newEndDate &&
-      isValidIsoCalendarDate(newEndDate) &&
+      isValidNewEndDate &&
       startDateValid &&
       newEndDate !== existing.applicationEndDate
     ) {
@@ -836,8 +891,43 @@ export function reconcileCandidateWithExisting(
   }
 
   // Non-corrigendum stable-identity matching:
-  // 1) Exact same source + same normalized advtNumber -> duplicate (even if title changed via PDF resolution!)
-  // 2) Different non-empty advtNumbers -> NEVER merge even if titles look identical!
+  // 1) Exact same source + same normalized advtNumber -> duplicate (even if title AND PDF path changed!)
+  // 2) Exact same source + same normalized recruitmentCycleId (without conflicting advtNumbers) -> duplicate
+  // 3) Different non-empty advtNumbers or recruitmentCycleIds -> NEVER merge even if titles look identical!
+  const candCycleNormEarly = normalizeRecruitmentCycleId(candidate.recruitmentCycleId);
+  const candSourceNorm = (candidate.sourceId ?? '').trim().toLowerCase();
+  if (candSourceNorm && candAdvtNorm) {
+    const exactAdvtExisting = existingJobs.find(
+      (j) =>
+        (j.sourceId ?? '').trim().toLowerCase() === candSourceNorm &&
+        normalizeAdvtNumber(j.advtNumber) === candAdvtNorm
+    );
+    if (exactAdvtExisting) {
+      return {
+        action: 'duplicate',
+        matchedJobId: exactAdvtExisting.id,
+        reason: `Same source and normalized advertisement number (${candidate.advtNumber}); deduplicated against ${exactAdvtExisting.id}.`,
+      };
+    }
+  }
+  if (candSourceNorm && candCycleNormEarly) {
+    const exactCycleExisting = existingJobs.find((j) => {
+      if ((j.sourceId ?? '').trim().toLowerCase() !== candSourceNorm) return false;
+      const exCycle = getJobCycleId(j);
+      if (!exCycle || exCycle !== candCycleNormEarly) return false;
+      const exAdvt = normalizeAdvtNumber(j.advtNumber);
+      if (candAdvtNorm && exAdvt && candAdvtNorm !== exAdvt) return false;
+      return true;
+    });
+    if (exactCycleExisting) {
+      return {
+        action: 'duplicate',
+        matchedJobId: exactCycleExisting.id,
+        reason: `Same source and normalized recruitment cycle (${candCycleNormEarly}); deduplicated against ${exactCycleExisting.id}.`,
+      };
+    }
+  }
+
   const normalizedExistingJobs = existingJobs.map((j) =>
     j.officialPdfUrl
       ? { ...j, officialPdfUrl: normalizeOfficialPdfUrl(j.officialPdfUrl) || j.officialPdfUrl }
